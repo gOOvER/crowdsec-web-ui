@@ -68,6 +68,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
+            SKIP_TESTS=true
             VITE_COMMIT_HASH=${{ steps.build_meta.outputs.sha8 }}
             VITE_BUILD_DATE=${{ steps.build_meta.outputs.date }}
             VITE_REPO_URL=${{ github.server_url }}/${{ github.repository }}

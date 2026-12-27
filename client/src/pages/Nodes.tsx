@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useContext, useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
@@ -27,7 +27,7 @@ import type {
 } from '../../../shared/agent';
 import { apiUrl } from '../lib/basePath';
 import { sessionFetch } from '../lib/sessionFetch';
-import { useToast } from '../contexts/ToastContext';
+import { ToastContext } from '../contexts/toast-context';
 
 type TabId = 'fleet' | 'hub' | 'rules' | 'snapshots';
 
@@ -64,7 +64,13 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export function Nodes() {
-  const { addToast } = useToast();
+  const toastCtx = useContext(ToastContext);
+  const notify = useCallback(
+    (message: string, type: 'success' | 'danger' | 'info' = 'info') => {
+      toastCtx?.addToast(message, type);
+    },
+    [toastCtx],
+  );
   const [tab, setTab] = useState<TabId>('fleet');
   const [nodes, setNodes] = useState<AgentNodeSummary[]>([]);
   const [statuses, setStatuses] = useState<Record<string, AgentNodeStatus>>({});
@@ -126,16 +132,12 @@ export function Nodes() {
       setSelectedNodeId((cur) => cur || onlineIds[0] || cfgRes.nodes[0]?.instanceId || '');
       setRolloutTargets((cur) => (cur.length > 0 ? cur : onlineIds));
     } catch (error) {
-      addToast({
-        type: 'error',
-        title: 'Fleet-Status konnte nicht geladen werden',
-        message: error instanceof Error ? error.message : String(error),
-      });
+      notify(`Fleet-Status konnte nicht geladen werden: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [addToast]);
+  }, [notify]);
 
   useEffect(() => {
     void loadFleet();
@@ -149,11 +151,11 @@ export function Nodes() {
       setHub(data);
     } catch (error) {
       setHub(null);
-      addToast({ type: 'error', title: 'Hub-Daten nicht verfügbar', message: error instanceof Error ? error.message : String(error) });
+      notify(`Hub-Daten nicht verfügbar: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
       setHubLoading(false);
     }
-  }, [addToast]);
+  }, [notify]);
 
   const loadRules = useCallback(async (instanceId: string) => {
     if (!instanceId) return;
@@ -163,11 +165,11 @@ export function Nodes() {
       setRules(data.rules);
     } catch (error) {
       setRules([]);
-      addToast({ type: 'error', title: 'Regeln nicht verfügbar', message: error instanceof Error ? error.message : String(error) });
+      notify(`Regeln nicht verfügbar: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
       setRulesLoading(false);
     }
-  }, [addToast]);
+  }, [notify]);
 
   const loadSnapshots = useCallback(async (instanceId: string) => {
     if (!instanceId) return;
@@ -177,11 +179,11 @@ export function Nodes() {
       setSnapshots(data.snapshots);
     } catch (error) {
       setSnapshots([]);
-      addToast({ type: 'error', title: 'Snapshots nicht verfügbar', message: error instanceof Error ? error.message : String(error) });
+      notify(`Snapshots nicht verfügbar: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
       setSnapshotsLoading(false);
     }
-  }, [addToast]);
+  }, [notify]);
 
   useEffect(() => {
     if (!selectedNodeId || !statuses[selectedNodeId]?.online) return;
@@ -207,10 +209,10 @@ export function Nodes() {
         ...prev,
         [instanceId]: { ...prev[instanceId], token: '' },
       }));
-      addToast({ type: 'success', title: 'Node-Agent gespeichert', message: instanceId });
+      notify(`Node-Agent gespeichert (${instanceId})`, 'success');
       await loadFleet(true);
     } catch (error) {
-      addToast({ type: 'error', title: 'Speichern fehlgeschlagen', message: error instanceof Error ? error.message : String(error) });
+      notify(`Speichern fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
       setSavingNode(null);
     }
@@ -219,10 +221,10 @@ export function Nodes() {
   const handleReloadNode = async (instanceId: string) => {
     try {
       await apiJson(`/api/agents/${encodeURIComponent(instanceId)}/reload`, { method: 'POST' });
-      addToast({ type: 'success', title: 'CrowdSec neu geladen', message: instanceId });
+      notify(`CrowdSec neu geladen (${instanceId})`, 'success');
       await loadFleet(true);
     } catch (error) {
-      addToast({ type: 'error', title: 'Reload fehlgeschlagen', message: error instanceof Error ? error.message : String(error) });
+      notify(`Reload fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     }
   };
 
@@ -240,11 +242,11 @@ export function Nodes() {
           ? JSON.stringify({ type: hubType, name: targetName })
           : undefined,
       });
-      addToast({ type: 'success', title: `Hub ${action} erfolgreich`, message: targetName || selectedNodeId });
+      notify(`Hub ${action} erfolgreich (${targetName || selectedNodeId})`, 'success');
       if (action === 'install') setHubInstallName('');
       await loadHub(selectedNodeId);
     } catch (error) {
-      addToast({ type: 'error', title: `Hub ${action} fehlgeschlagen`, message: error instanceof Error ? error.message : String(error) });
+      notify(`Hub ${action} fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
       setHubBusy(false);
     }
@@ -252,7 +254,7 @@ export function Nodes() {
 
   const handleFleetRollout = async (dryRun: boolean) => {
     if (rolloutTargets.length === 0) {
-      addToast({ type: 'error', title: 'Keine Ziel-Nodes gewählt', message: 'Bitte mindestens einen Online-Node auswählen.' });
+      notify('Bitte mindestens einen Online-Node auswählen.', 'danger');
       return;
     }
     setRolloutBusy(true);
@@ -270,16 +272,15 @@ export function Nodes() {
       });
       setRolloutResults(res.results);
       const okCount = res.results.filter((r) => r.ok).length;
-      addToast({
-        type: okCount === res.results.length ? 'success' : 'warning',
-        title: dryRun ? 'Trockentest (crowdsec -t) abgeschlossen' : 'Fleet-Rollout abgeschlossen',
-        message: `${okCount}/${res.results.length} Nodes erfolgreich`,
-      });
+      notify(
+        `${dryRun ? 'Trockentest (crowdsec -t)' : 'Fleet-Rollout'}: ${okCount}/${res.results.length} Nodes erfolgreich`,
+        okCount === res.results.length ? 'success' : 'danger',
+      );
       if (!dryRun && selectedNodeId) {
         void loadRules(selectedNodeId);
       }
     } catch (error) {
-      addToast({ type: 'error', title: 'Rollout fehlgeschlagen', message: error instanceof Error ? error.message : String(error) });
+      notify(`Rollout fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
       setRolloutBusy(false);
     }
@@ -292,10 +293,10 @@ export function Nodes() {
         method: 'DELETE',
         body: JSON.stringify({ kind: rule.kind, filename: rule.filename }),
       });
-      addToast({ type: 'success', title: 'Regel gelöscht', message: rule.filename });
+      notify(`Regel gelöscht (${rule.filename})`, 'success');
       await loadRules(selectedNodeId);
     } catch (error) {
-      addToast({ type: 'error', title: 'Löschen fehlgeschlagen', message: error instanceof Error ? error.message : String(error) });
+      notify(`Löschen fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     }
   };
 
@@ -306,10 +307,10 @@ export function Nodes() {
         `/api/agents/${encodeURIComponent(selectedNodeId)}/snapshots/${encodeURIComponent(snapshotId)}/restore`,
         { method: 'POST' },
       );
-      addToast({ type: 'success', title: 'Snapshot wiederhergestellt', message: snapshotId });
+      notify(`Snapshot wiederhergestellt (${snapshotId})`, 'success');
       await loadSnapshots(selectedNodeId);
     } catch (error) {
-      addToast({ type: 'error', title: 'Restore fehlgeschlagen', message: error instanceof Error ? error.message : String(error) });
+      notify(`Restore fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     }
   };
 
@@ -388,7 +389,7 @@ export function Nodes() {
                 type="button"
                 onClick={() => {
                   void navigator.clipboard.writeText(INSTALL_CMD);
-                  addToast({ type: 'success', title: 'Install-Befehl kopiert' });
+                  notify('Install-Befehl kopiert', 'success');
                 }}
                 className="inline-flex shrink-0 items-center gap-1 rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200"
               >

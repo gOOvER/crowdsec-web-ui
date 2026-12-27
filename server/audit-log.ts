@@ -22,7 +22,19 @@ export type AuditAction =
   | 'user.telegram-unlink'
   | 'user.delete'
   | 'telegram.settings-update'
-  | 'mqtt.settings-update';
+  | 'mqtt.settings-update'
+  | 'agent.node-configure'
+  | 'agent.node-remove'
+  | 'agent.fleet-rule-dry-run'
+  | 'agent.fleet-rule-rollout'
+  | 'agent.hub-update'
+  | 'agent.hub-upgrade'
+  | 'agent.hub-install'
+  | 'agent.hub-remove'
+  | 'agent.rule-write'
+  | 'agent.rule-delete'
+  | 'agent.snapshot-restore'
+  | 'agent.service-reload';
 export type AuditOutcome = 'success' | 'partial' | 'failure' | 'queued';
 
 export interface AuditActor {

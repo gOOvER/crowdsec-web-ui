@@ -6,7 +6,10 @@ import type { CrowdsecDatabase } from '../database';
 function createMemoryDatabase(): CrowdsecDatabase {
   const meta = new Map<string, string>();
   return {
-    getMeta: (key: string) => meta.get(key) ?? null,
+    getMeta: (key: string) => {
+      const value = meta.get(key);
+      return value !== undefined ? { key, value } : undefined;
+    },
     setMeta: (key: string, value: string) => {
       meta.set(key, value);
     },
@@ -42,7 +45,7 @@ describe('createAgentNodeStore', () => {
     expect(saved.token).toBe('abcdef0123456789abcdef0123456789');
 
     // Stored payload in SQLite meta must be encrypted, never plaintext token
-    const rawMeta = db.getMeta('node_agents_config') ?? '';
+    const rawMeta = db.getMeta('node_agents_config')?.value ?? '';
     expect(rawMeta.startsWith('enc:v1:')).toBe(true);
     expect(rawMeta).not.toContain('abcdef0123456789abcdef0123456789');
 

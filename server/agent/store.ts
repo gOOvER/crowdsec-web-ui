@@ -36,7 +36,7 @@ export function createAgentNodeStore(
   secretStore: NotificationSecretStore,
 ): AgentNodeStore {
   function readAll(): Record<string, StoredAgentNode> {
-    const raw = database.getMeta(AGENTS_META_KEY);
+    const raw = database.getMeta(AGENTS_META_KEY)?.value;
     if (!raw) return {};
     try {
       const { config } = secretStore.parseConfig(raw);

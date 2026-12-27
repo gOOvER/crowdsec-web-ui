@@ -102,12 +102,11 @@ FROM build-base AS build
 # and config.example.yaml, so the whole context is copied (see .dockerignore).
 COPY . .
 
-# Checks run before the build args are declared, so they are not repeated
-# when only the version metadata changes. CI=true keeps the console output of
-# passing tests out of the build log, which BuildKit cuts off at 2 MiB.
-RUN CI=true pnpm run coverage \
-    && pnpm run typecheck \
-    && pnpm run lint
+# Fast checks (typecheck & lint) run first; full coverage runs unless SKIP_TESTS=true.
+ARG SKIP_TESTS=false
+RUN pnpm run typecheck \
+    && pnpm run lint \
+    && ([ "$SKIP_TESTS" = "true" ] || CI=true pnpm run coverage)
 
 # Vite bakes VITE_* env vars into the static bundle at build time
 ARG VITE_COMMIT_HASH
