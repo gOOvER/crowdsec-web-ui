@@ -250,7 +250,7 @@ export function registerCloudflareRoutes(options: {
 
       const desired = new Map<string, { target: CloudflareAccessTarget; value: string; scenario: string }>();
       for (const row of activeDecisions) {
-        const classified = classifyCrowdsecValue(row.value);
+        const classified = classifyCrowdsecValue(row.value ?? '');
         if (classified) {
           desired.set(classified.normalized, {
             target: classified.target,
