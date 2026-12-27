@@ -126,7 +126,7 @@ describe('shared Add Decision modal on Decisions page', () => {
     expect(within(dialog).getByText(/^Default: 12h\./)).toBeInTheDocument();
 
     const presets = within(within(dialog).getByRole('group', { name: 'Duration presets' })).getAllByRole('button');
-    expect(presets.map((preset) => preset.textContent)).toEqual(['1h', '4h', '12h', '24h', '7d', '30d']);
+    expect(presets.map((preset) => preset.textContent)).toEqual(['1h', '4h', '12h', '24h', '7d', '30d', 'Permanent']);
     expect(within(dialog).getByRole('button', { name: '12h' })).toHaveAttribute('aria-pressed', 'true');
 
     await userEvent.click(within(dialog).getByRole('button', { name: '7d' }));
