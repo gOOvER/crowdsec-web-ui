@@ -155,6 +155,7 @@ export function Nodes() {
   // Snapshots state
   const [snapshots, setSnapshots] = useState<AgentSnapshotMeta[]>([]);
   const [snapshotsLoading, setSnapshotsLoading] = useState(false);
+  const [updatingFleet, setUpdatingFleet] = useState(false);
 
   const loadFleet = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
@@ -391,6 +392,28 @@ export function Nodes() {
     }
   };
 
+  const handleFleetAgentUpdate = async () => {
+    setUpdatingFleet(true);
+    try {
+      const res = await apiJson<{
+        results: Array<{ instanceId: string; instanceName: string; ok: boolean; updated?: boolean; error?: string }>;
+      }>('/api/agents/fleet/update', { method: 'POST' });
+      const updated = res.results.filter((r) => r.ok && r.updated).length;
+      const okCount = res.results.filter((r) => r.ok).length;
+      notify(
+        updated > 0
+          ? `Agent-Update: ${updated} Node(s) aktualisiert & neu gestartet (${okCount}/${res.results.length} OK)`
+          : `Alle ${okCount}/${res.results.length} Agents sind bereits aktuell`,
+        okCount === res.results.length ? 'success' : 'danger',
+      );
+      window.setTimeout(() => void loadFleet(true), 4000);
+    } catch (error) {
+      notify(`Fleet-Update fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
+    } finally {
+      setUpdatingFleet(false);
+    }
+  };
+
   const onlineNodes = nodes.filter((n) => statuses[n.instanceId]?.online);
   const allHubItems = hub?.[hubType] ?? [];
   const normalizedSearch = hubSearch.trim().toLowerCase();
@@ -427,15 +450,26 @@ export function Nodes() {
             Verwalte CrowdSec Node-Agents (Go-Daemon), Hub-Collections, Custom-YAML-Regeln mit Trockentest (crowdsec -t) und Snapshots.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadFleet(true)}
-          disabled={refreshing}
-          className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white px-3.5 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
-        >
-          <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
-          Aktualisieren
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleFleetAgentUpdate()}
+            disabled={updatingFleet || onlineNodes.length === 0}
+            className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white px-3.5 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
+          >
+            <Download className={`h-4 w-4 ${updatingFleet ? 'animate-bounce' : ''}`} />
+            {updatingFleet ? 'Prüfe Updates...' : 'Alle Agents updaten'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void loadFleet(true)}
+            disabled={refreshing}
+            className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white px-3.5 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
+          >
+            <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+            Aktualisieren
+          </button>
+        </div>
       </div>
 
       {/* Tabs */}

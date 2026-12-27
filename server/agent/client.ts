@@ -126,4 +126,13 @@ export const agentClient = {
 
   reloadService: (node: StoredAgentNode) =>
     requestAgent<{ ok: boolean; output?: string }>(node, 'POST', '/api/v1/service/reload', undefined, 30_000),
+
+  selfUpdate: (node: StoredAgentNode) =>
+    requestAgent<{ updated: boolean; current_sha: string; remote_sha: string; restarting: boolean; message: string }>(
+      node,
+      'POST',
+      '/api/v1/self-update',
+      undefined,
+      90_000,
+    ),
 };

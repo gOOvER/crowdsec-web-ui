@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,14 +70,18 @@ func (OSCommandRunner) Run(ctx context.Context, name string, args ...string) (st
 }
 
 type AgentConfig struct {
-	ListenAddr   string
-	Token        string
-	AllowedIPs   []string
-	ConfigDir    string
-	SnapshotDir  string
-	CscliBin     string
-	CrowdsecBin  string
-	SystemctlBin string
+	ListenAddr         string
+	Token              string
+	AllowedIPs         []string
+	ConfigDir          string
+	SnapshotDir        string
+	CscliBin           string
+	CrowdsecBin        string
+	SystemctlBin       string
+	AutoUpdate         bool
+	AutoUpdateInterval time.Duration
+	UpdateRepo         string
+	UpdateTag          string
 }
 
 type Agent struct {
@@ -104,6 +110,15 @@ func NewAgent(cfg AgentConfig, runner CommandRunner) *Agent {
 	if cfg.SystemctlBin == "" {
 		cfg.SystemctlBin = "systemctl"
 	}
+	if cfg.UpdateRepo == "" {
+		cfg.UpdateRepo = "gOOvER/crowdsec-web-ui"
+	}
+	if cfg.UpdateTag == "" {
+		cfg.UpdateTag = "agent-latest"
+	}
+	if cfg.AutoUpdateInterval <= 0 {
+		cfg.AutoUpdateInterval = time.Hour
+	}
 	return &Agent{
 		cfg:       cfg,
 		runner:    runner,
@@ -127,6 +142,7 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/snapshots", a.withAuth(a.handleSnapshotsList))
 	mux.HandleFunc("POST /api/v1/snapshots/{id}/restore", a.withAuth(a.handleSnapshotRestore))
 	mux.HandleFunc("POST /api/v1/service/reload", a.withAuth(a.handleServiceReload))
+	mux.HandleFunc("POST /api/v1/self-update", a.withAuth(a.handleSelfUpdate))
 	return mux
 }
 
@@ -1073,6 +1089,181 @@ func (a *Agent) handleServiceReload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": reloadOut})
 }
 
+type SelfUpdateResult struct {
+	Updated      bool   `json:"updated"`
+	CurrentSHA   string `json:"current_sha"`
+	RemoteSHA    string `json:"remote_sha"`
+	Restarting   bool   `json:"restarting"`
+	Message      string `json:"message"`
+}
+
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func parseChecksumForAsset(sumsText, assetName string) string {
+	for _, line := range strings.Split(sumsText, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == assetName {
+			return strings.ToLower(fields[0])
+		}
+	}
+	return ""
+}
+
+func (a *Agent) performSelfUpdate(ctx context.Context) (SelfUpdateResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return SelfUpdateResult{}, fmt.Errorf("cannot resolve executable path: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
+	currentSHA, err := sha256File(exePath)
+	if err != nil {
+		return SelfUpdateResult{}, fmt.Errorf("cannot hash current binary: %w", err)
+	}
+
+	assetName := fmt.Sprintf("crowdsec-node-agent-%s-%s", runtime.GOOS, runtime.GOARCH)
+	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", a.cfg.UpdateRepo, a.cfg.UpdateTag)
+	httpClient := &http.Client{Timeout: 60 * time.Second}
+
+	sumsReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/SHA256SUMS.txt", nil)
+	if err != nil {
+		return SelfUpdateResult{}, err
+	}
+	sumsResp, err := httpClient.Do(sumsReq)
+	if err != nil {
+		return SelfUpdateResult{}, fmt.Errorf("failed to fetch SHA256SUMS.txt: %w", err)
+	}
+	defer sumsResp.Body.Close()
+	if sumsResp.StatusCode != http.StatusOK {
+		return SelfUpdateResult{}, fmt.Errorf("SHA256SUMS.txt returned HTTP %d", sumsResp.StatusCode)
+	}
+	sumsBytes, err := io.ReadAll(io.LimitReader(sumsResp.Body, 64*1024))
+	if err != nil {
+		return SelfUpdateResult{}, err
+	}
+	remoteSHA := parseChecksumForAsset(string(sumsBytes), assetName)
+	if remoteSHA == "" {
+		return SelfUpdateResult{}, fmt.Errorf("asset %s not found in SHA256SUMS.txt", assetName)
+	}
+	if remoteSHA == currentSHA {
+		return SelfUpdateResult{
+			Updated:    false,
+			CurrentSHA: currentSHA,
+			RemoteSHA:  remoteSHA,
+			Restarting: false,
+			Message:    "Already up to date",
+		}, nil
+	}
+
+	binReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/"+assetName, nil)
+	if err != nil {
+		return SelfUpdateResult{}, err
+	}
+	binResp, err := httpClient.Do(binReq)
+	if err != nil {
+		return SelfUpdateResult{}, fmt.Errorf("failed to download %s: %w", assetName, err)
+	}
+	defer binResp.Body.Close()
+	if binResp.StatusCode != http.StatusOK {
+		return SelfUpdateResult{}, fmt.Errorf("binary download returned HTTP %d", binResp.StatusCode)
+	}
+
+	tmpPath := exePath + ".new"
+	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return SelfUpdateResult{}, fmt.Errorf("failed to create temp binary: %w", err)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmpFile, h), io.LimitReader(binResp.Body, 64*1024*1024)); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return SelfUpdateResult{}, fmt.Errorf("failed to write temp binary: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return SelfUpdateResult{}, err
+	}
+
+	downloadedSHA := hex.EncodeToString(h.Sum(nil))
+	if downloadedSHA != remoteSHA {
+		_ = os.Remove(tmpPath)
+		return SelfUpdateResult{}, fmt.Errorf("SHA256 mismatch: expected %s, got %s", remoteSHA, downloadedSHA)
+	}
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		_ = os.Remove(tmpPath)
+		return SelfUpdateResult{}, err
+	}
+	if err := os.Rename(tmpPath, exePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return SelfUpdateResult{}, fmt.Errorf("atomic binary replace failed: %w", err)
+	}
+
+	return SelfUpdateResult{
+		Updated:    true,
+		CurrentSHA: currentSHA,
+		RemoteSHA:  remoteSHA,
+		Restarting: true,
+		Message:    "Updated binary verified (SHA256) and replaced; restarting via systemd",
+	}, nil
+}
+
+func (a *Agent) handleSelfUpdate(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+
+	res, err := a.performSelfUpdate(ctx)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "Self-update failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+	if res.Updated && res.Restarting {
+		go func() {
+			time.Sleep(400 * time.Millisecond)
+			log.Printf("self-update applied (%s -> %s), exiting for systemd restart", res.CurrentSHA[:8], res.RemoteSHA[:8])
+			os.Exit(0)
+		}()
+	}
+}
+
+func (a *Agent) startAutoUpdateLoop() {
+	if !a.cfg.AutoUpdate {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(a.cfg.AutoUpdateInterval)
+		defer ticker.Stop()
+		for range ticker.C {
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			res, err := a.performSelfUpdate(ctx)
+			cancel()
+			if err != nil {
+				log.Printf("auto-update check failed: %v", err)
+				continue
+			}
+			if res.Updated {
+				log.Printf("auto-update applied (%s -> %s), exiting for systemd restart", res.CurrentSHA[:8], res.RemoteSHA[:8])
+				os.Exit(0)
+			}
+		}
+	}()
+}
+
 func (a *Agent) validateCrowdsecConfig(ctx context.Context) (string, error) {
 	stdout, stderr, err := a.runner.Run(ctx, a.cfg.CrowdsecBin, "-t")
 	combined := strings.TrimSpace(stdout + "\n" + stderr)
@@ -1112,18 +1303,29 @@ func main() {
 		log.Fatal("AGENT_TOKEN must be set and at least 16 characters long")
 	}
 
+	autoUpdate := strings.ToLower(envOr("AGENT_AUTOUPDATE", "true")) != "false"
+	autoUpdateInterval, err := time.ParseDuration(envOr("AGENT_AUTOUPDATE_INTERVAL", "1h"))
+	if err != nil || autoUpdateInterval < 5*time.Minute {
+		autoUpdateInterval = time.Hour
+	}
+
 	cfg := AgentConfig{
-		ListenAddr:   envOr("AGENT_LISTEN", "0.0.0.0:8095"),
-		Token:        token,
-		AllowedIPs:   splitCSV(os.Getenv("AGENT_ALLOWED_IPS")),
-		ConfigDir:    envOr("CROWDSEC_CONFIG_DIR", "/etc/crowdsec"),
-		SnapshotDir:  envOr("CROWDSEC_SNAPSHOT_DIR", "/var/lib/crowdsec-node-agent/snapshots"),
-		CscliBin:     envOr("CSCLI_BIN", "cscli"),
-		CrowdsecBin:  envOr("CROWDSEC_BIN", "crowdsec"),
-		SystemctlBin: envOr("SYSTEMCTL_BIN", "systemctl"),
+		ListenAddr:         envOr("AGENT_LISTEN", "0.0.0.0:8095"),
+		Token:              token,
+		AllowedIPs:         splitCSV(os.Getenv("AGENT_ALLOWED_IPS")),
+		ConfigDir:          envOr("CROWDSEC_CONFIG_DIR", "/etc/crowdsec"),
+		SnapshotDir:        envOr("CROWDSEC_SNAPSHOT_DIR", "/var/lib/crowdsec-node-agent/snapshots"),
+		CscliBin:           envOr("CSCLI_BIN", "cscli"),
+		CrowdsecBin:        envOr("CROWDSEC_BIN", "crowdsec"),
+		SystemctlBin:       envOr("SYSTEMCTL_BIN", "systemctl"),
+		AutoUpdate:         autoUpdate,
+		AutoUpdateInterval: autoUpdateInterval,
+		UpdateRepo:         envOr("AGENT_UPDATE_REPO", "gOOvER/crowdsec-web-ui"),
+		UpdateTag:          envOr("AGENT_UPDATE_TAG", "agent-latest"),
 	}
 
 	agent := NewAgent(cfg, OSCommandRunner{})
+	agent.startAutoUpdateLoop()
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           agent.Handler(),

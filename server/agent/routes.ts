@@ -452,4 +452,27 @@ export function registerAgentRoutes(options: {
       return handleError(context, error);
     }
   });
+
+  app.post(`${root}/fleet/update`, auth.ensureAuth, async (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    const targets = store.list().filter((n) => n.enabled && instanceMap.has(n.instanceId));
+    const results = await Promise.all(
+      targets.map(async (node) => {
+        const instanceName = instanceMap.get(node.instanceId)?.name ?? node.instanceId;
+        try {
+          const res = await agentClient.selfUpdate(node);
+          return { instanceId: node.instanceId, instanceName, ok: true, ...res };
+        } catch (error) {
+          return {
+            instanceId: node.instanceId,
+            instanceName,
+            ok: false,
+            error: error instanceof Error ? error.message : 'Update failed',
+          };
+        }
+      }),
+    );
+    return context.json({ results });
+  });
 }
