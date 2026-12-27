@@ -37,7 +37,13 @@ export type AuditAction =
   | 'agent.fleet-profile-dry-run'
   | 'agent.fleet-profile-rollout'
   | 'agent.snapshot-restore'
-  | 'agent.service-reload';
+  | 'agent.service-reload'
+  | 'cloudflare.config-update'
+  | 'cloudflare.security-update'
+  | 'cloudflare.rule-create'
+  | 'cloudflare.rule-delete'
+  | 'cloudflare.sync-bans'
+  | 'cloudflare.whitelist-nodes';
 export type AuditOutcome = 'success' | 'partial' | 'failure' | 'queued';
 
 export interface AuditActor {

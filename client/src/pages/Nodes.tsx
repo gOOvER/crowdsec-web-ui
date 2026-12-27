@@ -1,6 +1,7 @@
 import { useCallback, useContext, useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Cloud,
   Copy,
   Download,
   FileCode2,
@@ -35,8 +36,9 @@ import type {
 import { apiUrl } from '../lib/basePath';
 import { sessionFetch } from '../lib/sessionFetch';
 import { ToastContext } from '../contexts/toast-context';
+import { CloudflareShieldPanel } from '../components/CloudflareShieldPanel';
 
-type TabId = 'fleet' | 'audit' | 'hub' | 'profiles' | 'rules' | 'snapshots';
+type TabId = 'fleet' | 'audit' | 'hub' | 'profiles' | 'rules' | 'snapshots' | 'cloudflare';
 
 const SIGNAL_SCENARIOS_PROFILE_BLOCK = `name: ban_probing_and_time_based_ssh
 filters:
@@ -576,6 +578,7 @@ export function Nodes() {
             { id: 'profiles', label: 'Profiles (profiles.yaml)', icon: SlidersHorizontal },
             { id: 'rules', label: 'Custom Rules & Fleet Rollout', icon: FileCode2 },
             { id: 'snapshots', label: 'Snapshots & Rollback', icon: History },
+            { id: 'cloudflare', label: 'Cloudflare (Free)', icon: Cloud },
           ] as const
         ).map(({ id, label, icon: Icon }) => (
           <button
@@ -778,7 +781,7 @@ export function Nodes() {
       )}
 
       {/* Node Selector Bar for Hub / Rules / Snapshots */}
-      {!loading && tab !== 'fleet' && (
+      {!loading && tab !== 'fleet' && tab !== 'cloudflare' && (
         <div className="flex flex-wrap items-center gap-3 rounded-xl border border-gray-200 bg-white px-4 py-3 dark:border-gray-800 dark:bg-gray-900">
           <label className="text-xs font-semibold uppercase tracking-wider text-gray-500">
             Aktiver Node:
@@ -1434,6 +1437,8 @@ export function Nodes() {
           )}
         </div>
       )}
+      {/* TAB: Cloudflare Free-Tier Shield */}
+      {!loading && tab === 'cloudflare' && <CloudflareShieldPanel />}
     </div>
   );
 }
