@@ -1,4 +1,4 @@
-import type { CloudflareAccessMode, CloudflareConfigPublic } from '../../shared/cloudflare';
+import type { CloudflareBanSyncMode, CloudflareConfigPublic } from '../../shared/cloudflare';
 import type { CrowdsecDatabase } from '../database';
 import type { NotificationSecretStore } from '../notifications/secret-store';
 
@@ -10,8 +10,7 @@ export interface StoredCloudflareConfig {
   accountId: string;
   zoneId: string;
   zoneName: string;
-  autoSyncEnabled: boolean;
-  autoSyncMode: CloudflareAccessMode;
+  autoSyncMode: CloudflareBanSyncMode;
   autoSyncMaxRules: number;
 }
 
@@ -21,7 +20,6 @@ const DEFAULT_CONFIG: StoredCloudflareConfig = {
   accountId: '',
   zoneId: '',
   zoneName: '',
-  autoSyncEnabled: false,
   autoSyncMode: 'block',
   autoSyncMaxRules: 200,
 };
@@ -37,8 +35,7 @@ function readEnvConfig(): Partial<StoredCloudflareConfig> {
       accountId: typeof parsed.accountId === 'string' ? parsed.accountId.trim() : '',
       zoneId: typeof parsed.zoneId === 'string' ? parsed.zoneId.trim() : '',
       zoneName: typeof parsed.zoneName === 'string' ? parsed.zoneName.trim() : '',
-      autoSyncEnabled: parsed.autoSyncEnabled === true,
-      autoSyncMode: isValidMode(parsed.autoSyncMode) ? parsed.autoSyncMode : 'block',
+      autoSyncMode: isValidSyncMode(parsed.autoSyncMode) ? parsed.autoSyncMode : 'block',
       autoSyncMaxRules: clampMaxRules(parsed.autoSyncMaxRules),
     };
   } catch {
@@ -46,8 +43,8 @@ function readEnvConfig(): Partial<StoredCloudflareConfig> {
   }
 }
 
-function isValidMode(v: unknown): v is CloudflareAccessMode {
-  return v === 'block' || v === 'managed_challenge' || v === 'js_challenge' || v === 'whitelist';
+function isValidSyncMode(v: unknown): v is CloudflareBanSyncMode {
+  return v === 'block' || v === 'managed_challenge' || v === 'js_challenge';
 }
 
 function clampMaxRules(v: unknown): number {
@@ -77,8 +74,7 @@ export function createCloudflareConfigStore(
         accountId: typeof config.accountId === 'string' ? config.accountId : '',
         zoneId: typeof config.zoneId === 'string' ? config.zoneId : '',
         zoneName: typeof config.zoneName === 'string' ? config.zoneName : '',
-        autoSyncEnabled: config.autoSyncEnabled === true,
-        autoSyncMode: isValidMode(config.autoSyncMode) ? config.autoSyncMode : 'block',
+        autoSyncMode: isValidSyncMode(config.autoSyncMode) ? config.autoSyncMode : 'block',
         autoSyncMaxRules: clampMaxRules(config.autoSyncMaxRules),
       };
     } catch {
@@ -102,7 +98,6 @@ export function createCloudflareConfigStore(
       accountId: cfg.accountId,
       zoneId: cfg.zoneId,
       zoneName: cfg.zoneName,
-      autoSyncEnabled: cfg.autoSyncEnabled,
       autoSyncMode: cfg.autoSyncMode,
       autoSyncMaxRules: cfg.autoSyncMaxRules,
     };
@@ -116,8 +111,7 @@ export function createCloudflareConfigStore(
       accountId: patch.accountId !== undefined ? patch.accountId.trim() : current.accountId,
       zoneId: patch.zoneId !== undefined ? patch.zoneId.trim() : current.zoneId,
       zoneName: patch.zoneName !== undefined ? patch.zoneName.trim() : current.zoneName,
-      autoSyncEnabled: patch.autoSyncEnabled !== undefined ? Boolean(patch.autoSyncEnabled) : current.autoSyncEnabled,
-      autoSyncMode: isValidMode(patch.autoSyncMode) ? patch.autoSyncMode : current.autoSyncMode,
+      autoSyncMode: isValidSyncMode(patch.autoSyncMode) ? patch.autoSyncMode : current.autoSyncMode,
       autoSyncMaxRules: patch.autoSyncMaxRules !== undefined ? clampMaxRules(patch.autoSyncMaxRules) : current.autoSyncMaxRules,
     };
     const serialized = secretStore.serializeConfig(

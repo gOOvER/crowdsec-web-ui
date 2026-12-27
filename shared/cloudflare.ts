@@ -1,4 +1,5 @@
 export type CloudflareAccessMode = 'block' | 'managed_challenge' | 'js_challenge' | 'whitelist';
+export type CloudflareBanSyncMode = 'block' | 'managed_challenge' | 'js_challenge';
 export type CloudflareAccessTarget = 'ip' | 'ip6' | 'ip_range' | 'asn' | 'country';
 export type CloudflareSecurityLevel = 'off' | 'essentially_off' | 'low' | 'medium' | 'high' | 'under_attack';
 
@@ -8,8 +9,7 @@ export interface CloudflareConfigPublic {
   accountId: string;
   zoneId: string;
   zoneName: string;
-  autoSyncEnabled: boolean;
-  autoSyncMode: CloudflareAccessMode;
+  autoSyncMode: CloudflareBanSyncMode;
   autoSyncMaxRules: number;
 }
 

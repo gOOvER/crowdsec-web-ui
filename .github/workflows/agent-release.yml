@@ -56,6 +56,7 @@ jobs:
               agent/dist/crowdsec-node-agent-linux-amd64 \
               agent/dist/crowdsec-node-agent-linux-arm64 \
               agent/dist/SHA256SUMS.txt \
+              --latest=false \
               --title "CrowdSec Node Agent (Go Binary)" \
               --notes "Static Linux amd64 & arm64 binaries for \`crowdsec-node-agent\`. Install with:\n\`\`\`bash\ncurl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/agent/install.sh | sudo bash\n\`\`\`"
           fi

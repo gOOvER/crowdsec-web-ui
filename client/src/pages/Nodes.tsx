@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useState } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Cloud,
@@ -126,11 +126,12 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function Nodes() {
   const toastCtx = useContext(ToastContext);
+  const addToast = toastCtx?.addToast;
   const notify = useCallback(
     (message: string, type: 'success' | 'danger' | 'info' = 'info') => {
-      toastCtx?.addToast(message, type);
+      addToast?.(message, type);
     },
-    [toastCtx],
+    [addToast],
   );
   const [tab, setTab] = useState<TabId>('fleet');
   const [nodes, setNodes] = useState<AgentNodeSummary[]>([]);
@@ -144,6 +145,16 @@ export function Nodes() {
 
   // Selected node for Hub / Rules / Snapshots
   const [selectedNodeId, setSelectedNodeId] = useState<string>('');
+  const selectedNodeRef = useRef<string>('');
+  const hubReqRef = useRef(0);
+  const auditReqRef = useRef(0);
+  const profilesReqRef = useRef(0);
+  const rulesReqRef = useRef(0);
+  const snapshotsReqRef = useRef(0);
+
+  useEffect(() => {
+    selectedNodeRef.current = selectedNodeId;
+  }, [selectedNodeId]);
 
   // Hub state
   const [hub, setHub] = useState<AgentHubResponse | null>(null);
@@ -220,83 +231,122 @@ export function Nodes() {
 
   const loadHub = useCallback(async (instanceId: string) => {
     if (!instanceId) return;
+    const reqId = ++hubReqRef.current;
     setHubLoading(true);
     try {
       const data = await apiJson<AgentHubResponse>(`/api/agents/${encodeURIComponent(instanceId)}/hub?all=true`);
+      if (hubReqRef.current !== reqId || selectedNodeRef.current !== instanceId) return;
       setHub(data);
     } catch (error) {
+      if (hubReqRef.current !== reqId || selectedNodeRef.current !== instanceId) return;
       setHub(null);
       notify(`Hub-Daten nicht verfügbar: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
-      setHubLoading(false);
+      if (hubReqRef.current === reqId) setHubLoading(false);
     }
   }, [notify]);
 
   const loadAudit = useCallback(async (instanceId: string) => {
     if (!instanceId) return;
+    const reqId = ++auditReqRef.current;
     setAuditLoading(true);
     try {
       const data = await apiJson<AgentAuditReport>(`/api/agents/${encodeURIComponent(instanceId)}/audit`);
+      if (auditReqRef.current !== reqId || selectedNodeRef.current !== instanceId) return;
       setAudit(data);
     } catch (error) {
+      if (auditReqRef.current !== reqId || selectedNodeRef.current !== instanceId) return;
       setAudit(null);
       notify(`Server-Audit nicht verfügbar: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
-      setAuditLoading(false);
+      if (auditReqRef.current === reqId) setAuditLoading(false);
     }
   }, [notify]);
 
   const loadProfiles = useCallback(async (instanceId: string) => {
     if (!instanceId) return;
+    const reqId = ++profilesReqRef.current;
     setProfilesLoading(true);
     try {
       const data = await apiJson<{ content: string }>(`/api/agents/${encodeURIComponent(instanceId)}/profiles`);
+      if (profilesReqRef.current !== reqId || selectedNodeRef.current !== instanceId) return;
       setProfilesContent(data.content);
     } catch (error) {
+      if (profilesReqRef.current !== reqId || selectedNodeRef.current !== instanceId) return;
+      setProfilesContent('');
       notify(`profiles.yaml nicht verfügbar: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
-      setProfilesLoading(false);
+      if (profilesReqRef.current === reqId) setProfilesLoading(false);
     }
   }, [notify]);
 
   const loadRules = useCallback(async (instanceId: string) => {
     if (!instanceId) return;
+    const reqId = ++rulesReqRef.current;
     setRulesLoading(true);
     try {
       const data = await apiJson<{ rules: AgentRuleFile[] }>(`/api/agents/${encodeURIComponent(instanceId)}/rules`);
+      if (rulesReqRef.current !== reqId || selectedNodeRef.current !== instanceId) return;
       setRules(data.rules);
     } catch (error) {
+      if (rulesReqRef.current !== reqId || selectedNodeRef.current !== instanceId) return;
       setRules([]);
       notify(`Regeln nicht verfügbar: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
-      setRulesLoading(false);
+      if (rulesReqRef.current === reqId) setRulesLoading(false);
     }
   }, [notify]);
 
   const loadSnapshots = useCallback(async (instanceId: string) => {
     if (!instanceId) return;
+    const reqId = ++snapshotsReqRef.current;
     setSnapshotsLoading(true);
     try {
       const data = await apiJson<{ snapshots: AgentSnapshotMeta[] }>(`/api/agents/${encodeURIComponent(instanceId)}/snapshots`);
+      if (snapshotsReqRef.current !== reqId || selectedNodeRef.current !== instanceId) return;
       setSnapshots(data.snapshots);
     } catch (error) {
+      if (snapshotsReqRef.current !== reqId || selectedNodeRef.current !== instanceId) return;
       setSnapshots([]);
       notify(`Snapshots nicht verfügbar: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
-      setSnapshotsLoading(false);
+      if (snapshotsReqRef.current === reqId) setSnapshotsLoading(false);
     }
   }, [notify]);
 
+  const handleSelectNode = useCallback((nextNodeId: string) => {
+    selectedNodeRef.current = nextNodeId;
+    hubReqRef.current++;
+    auditReqRef.current++;
+    profilesReqRef.current++;
+    rulesReqRef.current++;
+    snapshotsReqRef.current++;
+    setHub(null);
+    setAudit(null);
+    setProfilesContent('');
+    setRules([]);
+    setSnapshots([]);
+    setSelectedNodeId(nextNodeId);
+  }, []);
+
   useEffect(() => {
     if (!selectedNodeId || !statuses[selectedNodeId]?.online) return;
+    const targetNode = selectedNodeId;
     const timer = window.setTimeout(() => {
-      if (tab === 'audit') void loadAudit(selectedNodeId);
-      if (tab === 'hub') void loadHub(selectedNodeId);
-      if (tab === 'profiles') void loadProfiles(selectedNodeId);
-      if (tab === 'rules') void loadRules(selectedNodeId);
-      if (tab === 'snapshots') void loadSnapshots(selectedNodeId);
+      if (tab === 'audit') void loadAudit(targetNode);
+      if (tab === 'hub') void loadHub(targetNode);
+      if (tab === 'profiles') void loadProfiles(targetNode);
+      if (tab === 'rules') void loadRules(targetNode);
+      if (tab === 'snapshots') void loadSnapshots(targetNode);
     }, 0);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      if (tab === 'audit') auditReqRef.current++;
+      if (tab === 'hub') hubReqRef.current++;
+      if (tab === 'profiles') profilesReqRef.current++;
+      if (tab === 'rules') rulesReqRef.current++;
+      if (tab === 'snapshots') snapshotsReqRef.current++;
+    };
   }, [tab, selectedNodeId, statuses, loadAudit, loadHub, loadProfiles, loadRules, loadSnapshots]);
 
   const handleSaveNode = async (instanceId: string) => {
@@ -788,7 +838,7 @@ export function Nodes() {
           </label>
           <select
             value={selectedNodeId}
-            onChange={(e) => setSelectedNodeId(e.target.value)}
+            onChange={(e) => handleSelectNode(e.target.value)}
             className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm text-gray-900 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-100"
           >
             {nodes.map((n) => (
@@ -947,7 +997,7 @@ export function Nodes() {
               {hubSearch.includes('/') && (
                 <button
                   type="button"
-                  disabled={hubBusy || !statuses[selectedNodeId]?.online}
+                  disabled={hubBusy || hubLoading || !statuses[selectedNodeId]?.online}
                   onClick={() => void handleHubAction('install', hubSearch.trim())}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-1.5 text-sm font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
                 >
@@ -1189,7 +1239,7 @@ export function Nodes() {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={profilesBusy || !profilesContent.trim() || rolloutTargets.length === 0}
+                disabled={profilesBusy || profilesLoading || !profilesContent.trim() || rolloutTargets.length === 0}
                 onClick={() => void handleFleetProfilesRollout(true)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 px-3.5 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
               >
@@ -1198,7 +1248,7 @@ export function Nodes() {
               </button>
               <button
                 type="button"
-                disabled={profilesBusy || !profilesContent.trim() || rolloutTargets.length === 0}
+                disabled={profilesBusy || profilesLoading || !profilesContent.trim() || rolloutTargets.length === 0}
                 onClick={() => void handleFleetProfilesRollout(false)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-4 py-2 text-sm font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
               >

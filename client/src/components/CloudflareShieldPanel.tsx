@@ -17,6 +17,7 @@ import type {
   CloudflareAccessMode,
   CloudflareAccessRule,
   CloudflareAccessTarget,
+  CloudflareBanSyncMode,
   CloudflareConfigPublic,
   CloudflareSyncResult,
   CloudflareTokenVerifyResult,
@@ -53,11 +54,12 @@ function formatBytes(bytes: number): string {
 
 export function CloudflareShieldPanel() {
   const toastCtx = useContext(ToastContext);
+  const addToast = toastCtx?.addToast;
   const notify = useCallback(
     (msg: string, type: 'success' | 'danger' | 'info' = 'info') => {
-      toastCtx?.addToast(msg, type);
+      addToast?.(msg, type);
     },
-    [toastCtx],
+    [addToast],
   );
 
   const [config, setConfig] = useState<CloudflareConfigPublic | null>(null);
@@ -192,7 +194,6 @@ export function CloudflareShieldPanel() {
           accountId: config.accountId,
           zoneId: config.zoneId,
           zoneName: config.zoneName,
-          autoSyncEnabled: config.autoSyncEnabled,
           autoSyncMode: config.autoSyncMode,
           autoSyncMaxRules: config.autoSyncMaxRules,
         }),
@@ -415,7 +416,7 @@ export function CloudflareShieldPanel() {
             </label>
             <select
               value={config.autoSyncMode}
-              onChange={(e) => setConfig({ ...config, autoSyncMode: e.target.value as CloudflareAccessMode })}
+              onChange={(e) => setConfig({ ...config, autoSyncMode: e.target.value as CloudflareBanSyncMode })}
               className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm dark:border-gray-700 dark:bg-gray-950"
             >
               <option value="block">Block (Hard-Block am Edge)</option>
@@ -812,9 +813,11 @@ export function CloudflareShieldPanel() {
                                 type="button"
                                 disabled={busyAction !== null}
                                 onClick={() => void handleDeleteRule(r.id)}
+                                aria-label={`Regel ${r.configuration.value} entfernen`}
+                                title={`Regel ${r.configuration.value} entfernen`}
                                 className="inline-flex items-center gap-1 rounded px-2 py-1 text-red-600 hover:bg-red-500/10 dark:text-red-400"
                               >
-                                <Trash2 className="h-3.5 w-3.5" />
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                               </button>
                             </td>
                           </tr>

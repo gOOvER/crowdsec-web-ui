@@ -13,6 +13,8 @@ import type {
 
 const CF_API_BASE = 'https://api.cloudflare.com/client/v4';
 export const CROWDSEC_CF_NOTE_PREFIX = '[crowdsec-web-ui]';
+export const CROWDSEC_CF_SYNC_NOTE_PREFIX = '[crowdsec-web-ui:sync]';
+const MAX_PAGINATION_PAGES = 50;
 
 export class CloudflareApiError extends Error {
   constructor(message: string, readonly status: number) {
@@ -20,18 +22,27 @@ export class CloudflareApiError extends Error {
   }
 }
 
+interface CfResultInfo {
+  page?: number;
+  per_page?: number;
+  total_pages?: number;
+  count?: number;
+  total_count?: number;
+}
+
 interface CfEnvelope<T> {
   success: boolean;
   errors?: Array<{ code?: number; message?: string }>;
   result: T;
+  result_info?: CfResultInfo;
 }
 
-async function cfRequest<T>(
+async function cfRequestWithMeta<T>(
   apiToken: string,
   method: string,
   path: string,
   body?: unknown,
-): Promise<T> {
+): Promise<{ result: T; resultInfo?: CfResultInfo }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 20_000);
   try {
@@ -56,7 +67,7 @@ async function cfRequest<T>(
         || `Cloudflare API HTTP ${res.status}`;
       throw new CloudflareApiError(errMsg, res.status || 502);
     }
-    return parsed.result;
+    return { result: parsed.result, resultInfo: parsed.result_info };
   } catch (error) {
     if (error instanceof CloudflareApiError) throw error;
     if (error instanceof Error && error.name === 'AbortError') {
@@ -71,22 +82,45 @@ async function cfRequest<T>(
   }
 }
 
+async function cfRequest<T>(
+  apiToken: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const { result } = await cfRequestWithMeta<T>(apiToken, method, path, body);
+  return result;
+}
+
 export const cloudflareClient = {
   async listZones(apiToken: string): Promise<CloudflareZoneSummary[]> {
-    const raw = await cfRequest<Array<{
+    type RawZone = {
       id: string;
       name: string;
       status: string;
       plan?: { name?: string };
       account?: { id?: string };
-    }>>(apiToken, 'GET', '/zones?per_page=50');
-    return raw.map((z) => ({
-      id: z.id,
-      name: z.name,
-      status: z.status,
-      plan: z.plan?.name ?? 'Free',
-      accountId: z.account?.id ?? '',
-    }));
+    };
+    const zones: CloudflareZoneSummary[] = [];
+    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
+      const { result, resultInfo } = await cfRequestWithMeta<RawZone[]>(
+        apiToken,
+        'GET',
+        `/zones?per_page=50&page=${page}`,
+      );
+      for (const z of result) {
+        zones.push({
+          id: z.id,
+          name: z.name,
+          status: z.status,
+          plan: z.plan?.name ?? 'Free',
+          accountId: z.account?.id ?? '',
+        });
+      }
+      const totalPages = resultInfo?.total_pages ?? 1;
+      if (page >= totalPages || result.length === 0) break;
+    }
+    return zones;
   },
 
   async getZoneSecurityState(apiToken: string, zoneId: string): Promise<CloudflareZoneSecurityState> {
@@ -127,36 +161,69 @@ export const cloudflareClient = {
         }
       }
     }`;
-    const res = await fetch(`${CF_API_BASE}/graphql`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ query, variables: { zoneTag: zoneId, since } }),
-    });
-    const json = (await res.json()) as {
-      data?: {
-        viewer?: {
-          zones?: Array<{
-            httpRequests1hGroups?: Array<{
-              sum?: { requests?: number; cachedRequests?: number; threats?: number; bytes?: number; pageViews?: number };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    try {
+      const res = await fetch(`${CF_API_BASE}/graphql`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ query, variables: { zoneTag: zoneId, since } }),
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      let json: {
+        errors?: Array<{ message?: string }>;
+        data?: {
+          viewer?: {
+            zones?: Array<{
+              httpRequests1hGroups?: Array<{
+                sum?: { requests?: number; cachedRequests?: number; threats?: number; bytes?: number; pageViews?: number };
+              }>;
             }>;
-          }>;
+          };
         };
-      };
-    };
-    const groups = json?.data?.viewer?.zones?.[0]?.httpRequests1hGroups ?? [];
-    return groups.reduce<CloudflareAnalytics24h>(
-      (acc, g) => ({
-        requests: acc.requests + (g.sum?.requests ?? 0),
-        cachedRequests: acc.cachedRequests + (g.sum?.cachedRequests ?? 0),
-        threats: acc.threats + (g.sum?.threats ?? 0),
-        bandwidthBytes: acc.bandwidthBytes + (g.sum?.bytes ?? 0),
-        pageViews: acc.pageViews + (g.sum?.pageViews ?? 0),
-      }),
-      { requests: 0, cachedRequests: 0, threats: 0, bandwidthBytes: 0, pageViews: 0 },
-    );
+      } | null = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch {
+        json = null;
+      }
+      if (!res.ok) {
+        const msg = json?.errors?.map((e) => e.message).filter(Boolean).join('; ')
+          || `Cloudflare GraphQL HTTP ${res.status}`;
+        throw new CloudflareApiError(msg, res.status || 502);
+      }
+      if (!json || (Array.isArray(json.errors) && json.errors.length > 0)) {
+        const msg = json?.errors?.map((e) => e.message).filter(Boolean).join('; ')
+          || 'Cloudflare GraphQL returned an invalid response';
+        throw new CloudflareApiError(msg, 403);
+      }
+      const groups = json.data?.viewer?.zones?.[0]?.httpRequests1hGroups ?? [];
+      return groups.reduce<CloudflareAnalytics24h>(
+        (acc, g) => ({
+          requests: acc.requests + (g.sum?.requests ?? 0),
+          cachedRequests: acc.cachedRequests + (g.sum?.cachedRequests ?? 0),
+          threats: acc.threats + (g.sum?.threats ?? 0),
+          bandwidthBytes: acc.bandwidthBytes + (g.sum?.bytes ?? 0),
+          pageViews: acc.pageViews + (g.sum?.pageViews ?? 0),
+        }),
+        { requests: 0, cachedRequests: 0, threats: 0, bandwidthBytes: 0, pageViews: 0 },
+      );
+    } catch (error) {
+      if (error instanceof CloudflareApiError) throw error;
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new CloudflareApiError('Cloudflare GraphQL request timed out', 504);
+      }
+      throw new CloudflareApiError(
+        error instanceof Error ? error.message : 'Cloudflare GraphQL request failed',
+        502,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
   },
 
   async patchZoneSetting(apiToken: string, zoneId: string, settingId: string, value: string): Promise<void> {
@@ -172,21 +239,34 @@ export const cloudflareClient = {
   },
 
   async listAccessRules(apiToken: string, zoneId: string, perPage = 100): Promise<CloudflareAccessRule[]> {
-    const raw = await cfRequest<Array<{
+    type RawAccessRule = {
       id: string;
       mode: CloudflareAccessMode;
       notes?: string;
       created_on?: string;
       configuration: { target: string; value: string };
-    }>>(apiToken, 'GET', `/zones/${zoneId}/firewall/access_rules/rules?per_page=${perPage}`);
-    return raw.map((r) => ({
-      id: r.id,
-      mode: r.mode,
-      notes: r.notes ?? '',
-      created_on: r.created_on,
-      configuration: r.configuration,
-      managedByCrowdsec: (r.notes ?? '').startsWith(CROWDSEC_CF_NOTE_PREFIX),
-    }));
+    };
+    const all: CloudflareAccessRule[] = [];
+    for (let page = 1; page <= MAX_PAGINATION_PAGES; page++) {
+      const { result, resultInfo } = await cfRequestWithMeta<RawAccessRule[]>(
+        apiToken,
+        'GET',
+        `/zones/${zoneId}/firewall/access_rules/rules?per_page=${perPage}&page=${page}`,
+      );
+      for (const r of result) {
+        all.push({
+          id: r.id,
+          mode: r.mode,
+          notes: r.notes ?? '',
+          created_on: r.created_on,
+          configuration: r.configuration,
+          managedByCrowdsec: (r.notes ?? '').startsWith(CROWDSEC_CF_SYNC_NOTE_PREFIX),
+        });
+      }
+      const totalPages = resultInfo?.total_pages ?? 1;
+      if (page >= totalPages || result.length === 0) break;
+    }
+    return all;
   },
 
   async createAccessRule(
@@ -211,7 +291,33 @@ export const cloudflareClient = {
       notes: r.notes ?? '',
       created_on: r.created_on,
       configuration: r.configuration,
-      managedByCrowdsec: (r.notes ?? '').startsWith(CROWDSEC_CF_NOTE_PREFIX),
+      managedByCrowdsec: (r.notes ?? '').startsWith(CROWDSEC_CF_SYNC_NOTE_PREFIX),
+    };
+  },
+
+  async updateAccessRule(
+    apiToken: string,
+    zoneId: string,
+    ruleId: string,
+    input: { mode: CloudflareAccessMode; notes: string },
+  ): Promise<CloudflareAccessRule> {
+    const r = await cfRequest<{
+      id: string;
+      mode: CloudflareAccessMode;
+      notes?: string;
+      created_on?: string;
+      configuration: { target: string; value: string };
+    }>(apiToken, 'PATCH', `/zones/${zoneId}/firewall/access_rules/rules/${encodeURIComponent(ruleId)}`, {
+      mode: input.mode,
+      notes: input.notes,
+    });
+    return {
+      id: r.id,
+      mode: r.mode,
+      notes: r.notes ?? '',
+      created_on: r.created_on,
+      configuration: r.configuration,
+      managedByCrowdsec: (r.notes ?? '').startsWith(CROWDSEC_CF_SYNC_NOTE_PREFIX),
     };
   },
 
@@ -237,13 +343,39 @@ export const cloudflareClient = {
   },
 
   async fetchOfficialCloudflareIps(): Promise<{ ipv4: string[]; ipv6: string[] }> {
-    const [v4Res, v6Res] = await Promise.all([
-      fetch('https://www.cloudflare.com/ips-v4'),
-      fetch('https://www.cloudflare.com/ips-v6'),
-    ]);
-    const ipv4 = (await v4Res.text()).split('\n').map((s) => s.trim()).filter(Boolean);
-    const ipv6 = (await v6Res.text()).split('\n').map((s) => s.trim()).filter(Boolean);
-    return { ipv4, ipv6 };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    try {
+      const [v4Res, v6Res] = await Promise.all([
+        fetch('https://www.cloudflare.com/ips-v4', { signal: controller.signal }),
+        fetch('https://www.cloudflare.com/ips-v6', { signal: controller.signal }),
+      ]);
+      if (!v4Res.ok) {
+        throw new CloudflareApiError(`Failed to download Cloudflare IPv4 list (HTTP ${v4Res.status})`, 502);
+      }
+      if (!v6Res.ok) {
+        throw new CloudflareApiError(`Failed to download Cloudflare IPv6 list (HTTP ${v6Res.status})`, 502);
+      }
+      const ipv4Re = /^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/;
+      const ipv6Re = /^[0-9a-fA-F:]+\/\d{1,3}$/;
+      const ipv4 = (await v4Res.text()).split('\n').map((s) => s.trim()).filter((s) => ipv4Re.test(s));
+      const ipv6 = (await v6Res.text()).split('\n').map((s) => s.trim()).filter((s) => ipv6Re.test(s));
+      if (ipv4.length === 0 || ipv6.length === 0) {
+        throw new CloudflareApiError('Official Cloudflare IP list download returned empty IPv4 or IPv6 ranges', 502);
+      }
+      return { ipv4, ipv6 };
+    } catch (error) {
+      if (error instanceof CloudflareApiError) throw error;
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new CloudflareApiError('Cloudflare IP list download timed out', 504);
+      }
+      throw new CloudflareApiError(
+        error instanceof Error ? error.message : 'Failed to download Cloudflare IP lists',
+        502,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
   },
 
   async verifyToken(apiToken: string, preferredZoneId?: string): Promise<CloudflareTokenVerifyResult> {
@@ -312,22 +444,22 @@ export const cloudflareClient = {
     };
 
     const capabilities = await Promise.all([
-      probe('zone_read', 'Zone lesen', 'Zone:Read', () =>
+      probe('zone_read', 'Zone lesen', 'Zone:Read (geprüft)', () =>
         cfRequest(apiToken, 'GET', `/zones/${targetZone.id}`),
       ),
-      probe('zone_settings', 'Security Settings / Under Attack / SSL', 'Zone Settings:Read/Edit', () =>
+      probe('zone_settings', 'Security Settings / Under Attack / SSL', 'Zone Settings:Read geprüft (Edit für Toggles nötig)', () =>
         cfRequest(apiToken, 'GET', `/zones/${targetZone.id}/settings/security_level`),
       ),
-      probe('access_rules', 'IP Access Rules (CrowdSec Ban-Sync)', 'Firewall Services:Edit', () =>
+      probe('access_rules', 'IP Access Rules (CrowdSec Ban-Sync)', 'Firewall Services:Read geprüft (Edit für Sync nötig)', () =>
         cfRequest(apiToken, 'GET', `/zones/${targetZone.id}/firewall/access_rules/rules?per_page=1`),
       ),
-      probe('waf_rules', 'WAF Custom Rules (Free 5/Zone)', 'Zone WAF:Read/Edit', () =>
+      probe('waf_rules', 'WAF Custom Rules (Free 5/Zone)', 'Zone WAF:Read (geprüft)', () =>
         cfRequest(apiToken, 'GET', `/zones/${targetZone.id}/rulesets/phases/http_request_firewall_custom/entrypoint`),
       ),
-      probe('bot_fight', 'Bot Fight Mode (Free)', 'Bot Management:Edit', () =>
+      probe('bot_fight', 'Bot Fight Mode (Free)', 'Bot Management:Read geprüft (Edit für Toggle nötig)', () =>
         cfRequest(apiToken, 'GET', `/zones/${targetZone.id}/bot_management`),
       ),
-      probe('analytics', '24h Edge Analytics (GraphQL)', 'Analytics:Read', () =>
+      probe('analytics', '24h Edge Analytics (GraphQL)', 'Analytics:Read (geprüft)', () =>
         this.getAnalytics24h(apiToken, targetZone.id),
       ),
     ]);

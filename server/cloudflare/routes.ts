@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 import type {
   CloudflareAccessMode,
   CloudflareAccessTarget,
+  CloudflareBanSyncMode,
   CloudflareSecurityLevel,
   CloudflareSyncResult,
 } from '../../shared/cloudflare';
@@ -15,6 +16,7 @@ import {
   CloudflareApiError,
   cloudflareClient,
   CROWDSEC_CF_NOTE_PREFIX,
+  CROWDSEC_CF_SYNC_NOTE_PREFIX,
 } from './client';
 import { createCloudflareConfigStore } from './store';
 
@@ -22,6 +24,7 @@ import { createCloudflareConfigStore } from './store';
 type HonoContext = any;
 
 const VALID_MODES = new Set<CloudflareAccessMode>(['block', 'managed_challenge', 'js_challenge', 'whitelist']);
+const VALID_SYNC_MODES = new Set<CloudflareBanSyncMode>(['block', 'managed_challenge', 'js_challenge']);
 const VALID_TARGETS = new Set<CloudflareAccessTarget>(['ip', 'ip6', 'ip_range', 'asn', 'country']);
 const VALID_SEC_LEVELS = new Set<CloudflareSecurityLevel>(['off', 'essentially_off', 'low', 'medium', 'high', 'under_attack']);
 
@@ -98,15 +101,17 @@ export function registerCloudflareRoutes(options: {
     if (denied) return denied;
     const body = await readBody(context);
     if (!body) return context.json({ error: 'Invalid JSON payload' }, 400);
+    if (body.autoSyncMode !== undefined && !VALID_SYNC_MODES.has(body.autoSyncMode as CloudflareBanSyncMode)) {
+      return context.json({ error: 'Invalid sync mode (whitelist is not allowed for ban synchronization)' }, 400);
+    }
     const saved = store.update({
       enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
       apiToken: typeof body.apiToken === 'string' ? body.apiToken : undefined,
       accountId: typeof body.accountId === 'string' ? body.accountId : undefined,
       zoneId: typeof body.zoneId === 'string' ? body.zoneId : undefined,
       zoneName: typeof body.zoneName === 'string' ? body.zoneName : undefined,
-      autoSyncEnabled: typeof body.autoSyncEnabled === 'boolean' ? body.autoSyncEnabled : undefined,
-      autoSyncMode: VALID_MODES.has(body.autoSyncMode as CloudflareAccessMode)
-        ? (body.autoSyncMode as CloudflareAccessMode)
+      autoSyncMode: VALID_SYNC_MODES.has(body.autoSyncMode as CloudflareBanSyncMode)
+        ? (body.autoSyncMode as CloudflareBanSyncMode)
         : undefined,
       autoSyncMaxRules: typeof body.autoSyncMaxRules === 'number' ? body.autoSyncMaxRules : undefined,
     });
@@ -115,7 +120,6 @@ export function registerCloudflareRoutes(options: {
       outcome: 'success',
       enabled: saved.enabled,
       zone_id: saved.zoneId,
-      auto_sync: saved.autoSyncEnabled,
     });
     return context.json({ config: store.getPublic() });
   });
@@ -259,26 +263,32 @@ export function registerCloudflareRoutes(options: {
     const cfg = store.get();
 
     try {
-      // Read active, unexpired ban decisions from CrowdSec Web UI's SQLite cache
+      // Read all active, non-simulated ban decisions from CrowdSec Web UI's SQLite cache
+      // Build the full deduplicated active-target set BEFORE applying autoSyncMaxRules
+      // so cleanup never deletes still-active bans beyond the creation limit.
       const activeDecisions = database
         .getActiveDecisions(new Date().toISOString())
-        .filter((d) => d.type === 'ban')
-        .slice(0, cfg.autoSyncMaxRules);
+        .filter((d) => d.type === 'ban' && d.simulated !== 1 && d.simulated !== true);
 
-      const desired = new Map<string, { target: CloudflareAccessTarget; value: string; scenario: string }>();
+      const allActiveTargets = new Map<string, { target: CloudflareAccessTarget; value: string; scenario: string }>();
       for (const row of activeDecisions) {
         const classified = classifyCrowdsecValue(row.value ?? '');
         if (classified) {
-          desired.set(classified.normalized, {
-            target: classified.target,
-            value: classified.normalized,
-            scenario: row.scenario || 'crowdsec',
-          });
+          const key = `${classified.target}:${classified.normalized}`;
+          if (!allActiveTargets.has(key)) {
+            allActiveTargets.set(key, {
+              target: classified.target,
+              value: classified.normalized,
+              scenario: row.scenario || 'crowdsec',
+            });
+          }
         }
       }
 
       const existingRules = await cloudflareClient.listAccessRules(req.apiToken, req.zoneId, 100);
-      const existingByValue = new Map(existingRules.map((r) => [r.configuration.value, r]));
+      const existingByKey = new Map(
+        existingRules.map((r) => [`${r.configuration.target}:${r.configuration.value}`, r]),
+      );
 
       let synced = 0;
       let skipped = 0;
@@ -286,9 +296,36 @@ export function registerCloudflareRoutes(options: {
       let failed = 0;
       const errors: string[] = [];
 
-      // Add missing CrowdSec bans to Cloudflare
-      for (const [val, entry] of desired.entries()) {
-        if (existingByValue.has(val)) {
+      // Count how many rules are already active for CrowdSec sync, and cap newly created rules
+      let createdCount = 0;
+      const existingManagedActive = existingRules.filter(
+        (r) => r.managedByCrowdsec && allActiveTargets.has(`${r.configuration.target}:${r.configuration.value}`),
+      ).length;
+      const remainingCreateBudget = Math.max(0, cfg.autoSyncMaxRules - existingManagedActive);
+
+      // Add missing CrowdSec bans to Cloudflare and reconcile mode changes on sync-managed rules
+      for (const [key, entry] of allActiveTargets.entries()) {
+        const existing = existingByKey.get(key);
+        if (existing) {
+          if (existing.managedByCrowdsec && existing.mode !== cfg.autoSyncMode) {
+            try {
+              await cloudflareClient.updateAccessRule(req.apiToken, req.zoneId, existing.id, {
+                mode: cfg.autoSyncMode,
+                notes: `${CROWDSEC_CF_SYNC_NOTE_PREFIX} ${entry.scenario}`,
+              });
+              synced++;
+            } catch (error) {
+              failed++;
+              if (errors.length < 5) {
+                errors.push(`${entry.value}: ${error instanceof Error ? error.message : 'update failed'}`);
+              }
+            }
+          } else {
+            skipped++;
+          }
+          continue;
+        }
+        if (createdCount >= remainingCreateBudget) {
           skipped++;
           continue;
         }
@@ -297,25 +334,30 @@ export function registerCloudflareRoutes(options: {
             target: entry.target,
             value: entry.value,
             mode: cfg.autoSyncMode,
-            notes: `${CROWDSEC_CF_NOTE_PREFIX} ${entry.scenario}`,
+            notes: `${CROWDSEC_CF_SYNC_NOTE_PREFIX} ${entry.scenario}`,
           });
           synced++;
+          createdCount++;
         } catch (error) {
           failed++;
           if (errors.length < 5) {
-            errors.push(`${val}: ${error instanceof Error ? error.message : 'failed'}`);
+            errors.push(`${entry.value}: ${error instanceof Error ? error.message : 'failed'}`);
           }
         }
       }
 
-      // Remove expired CrowdSec-managed rules no longer active in CrowdSec
+      // Remove expired sync-managed rules no longer active in CrowdSec (never touches manual rules)
       for (const rule of existingRules) {
-        if (rule.managedByCrowdsec && !desired.has(rule.configuration.value)) {
+        const key = `${rule.configuration.target}:${rule.configuration.value}`;
+        if (rule.managedByCrowdsec && !allActiveTargets.has(key)) {
           try {
             await cloudflareClient.deleteAccessRule(req.apiToken, req.zoneId, rule.id);
             removed++;
-          } catch {
-            // ignore individual cleanup errors
+          } catch (error) {
+            failed++;
+            if (errors.length < 5) {
+              errors.push(`delete ${rule.configuration.value}: ${error instanceof Error ? error.message : 'failed'}`);
+            }
           }
         }
       }
@@ -325,7 +367,7 @@ export function registerCloudflareRoutes(options: {
         skipped,
         removed,
         failed,
-        totalCrowdsecTargets: desired.size,
+        totalCrowdsecTargets: allActiveTargets.size,
         errors,
       };
       auditLog.record(context, { action: 'cloudflare.sync-bans', outcome: failed === 0 ? 'success' : 'partial', ...result });

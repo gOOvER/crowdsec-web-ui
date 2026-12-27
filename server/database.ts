@@ -68,6 +68,8 @@ const STATE_SETTING_KEYS = new Set([
   'manual_refresh_enabled',
   'telegram_settings',
   'mqtt_settings',
+  'node_agents_config',
+  'cloudflare_shield_config',
 ]);
 const STATE_SETTING_PREFIXES = ['auth_', 'branding_'];
 const DECISION_DUPLICATE_RANK_VERSION = '2';
@@ -632,6 +634,13 @@ export class CrowdsecDatabase {
     initStatisticsCaptureSchema(this.db);
     if (this.statePath) {
       attachStateDatabase(this.db, this.statePath);
+      this.db.exec(`
+        INSERT OR IGNORE INTO ${STATE_SCHEMA}.settings (key, value)
+        SELECT key, value FROM meta
+        WHERE key IN ('node_agents_config', 'cloudflare_shield_config');
+        DELETE FROM meta
+        WHERE key IN ('node_agents_config', 'cloudflare_shield_config');
+      `);
       restoreAlertDeletionTombstones(this.db);
     }
     this.loadDecisionDuplicateRefreshState();
