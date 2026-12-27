@@ -411,6 +411,95 @@ export function registerAgentRoutes(options: {
     }
   });
 
+  // Profiles (profiles.yaml) per-node & Fleet Rollout
+  app.get(`${root}/:instanceId/profiles`, auth.ensureAuth, async (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    const resolved = requireNode(context);
+    if ('response' in resolved) return resolved.response;
+    try {
+      return context.json(await agentClient.getProfiles(resolved.node));
+    } catch (error) {
+      return handleError(context, error);
+    }
+  });
+
+  app.put(`${root}/:instanceId/profiles`, auth.ensureAuth, async (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    const resolved = requireNode(context);
+    if ('response' in resolved) return resolved.response;
+    const body = await readJsonBody(context);
+    const content = String(body?.content ?? '');
+    const dry_run = body?.dry_run === true;
+    if (!content.trim()) {
+      return context.json({ error: 'profiles.yaml content is required' }, 400);
+    }
+    try {
+      const result = await agentClient.putProfiles(resolved.node, { content, dry_run });
+      if (!dry_run) {
+        auditLog.record(context, { action: 'agent.profile-write', outcome: 'success', instance_id: resolved.node.instanceId });
+      }
+      return context.json(result);
+    } catch (error) {
+      return handleError(context, error);
+    }
+  });
+
+  app.post(`${root}/fleet/profiles`, auth.ensureAuth, async (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    const body = await readJsonBody(context);
+    const content = String(body?.content ?? '');
+    const dryRun = body?.dry_run === true;
+    const requestedIds = Array.isArray(body?.instanceIds)
+      ? body!.instanceIds.filter((id): id is string => typeof id === 'string')
+      : [];
+    if (!content.trim()) {
+      return context.json({ error: 'profiles.yaml content is required' }, 400);
+    }
+    const targets = store
+      .list()
+      .filter((n) => n.enabled && instanceMap.has(n.instanceId))
+      .filter((n) => requestedIds.length === 0 || requestedIds.includes(n.instanceId));
+    if (targets.length === 0) {
+      return context.json({ error: 'No enabled target node agents selected' }, 400);
+    }
+    const results: FleetRuleRolloutResult[] = await Promise.all(
+      targets.map(async (node): Promise<FleetRuleRolloutResult> => {
+        const instanceName = instanceMap.get(node.instanceId)?.name ?? node.instanceId;
+        try {
+          const res = await agentClient.putProfiles(node, { content, dry_run: dryRun });
+          return {
+            instanceId: node.instanceId,
+            instanceName,
+            ok: true,
+            dry_run: res.dry_run,
+            filename: 'profiles.yaml',
+            snapshot_id: res.snapshot_id,
+            output: res.output,
+          };
+        } catch (error) {
+          return {
+            instanceId: node.instanceId,
+            instanceName,
+            ok: false,
+            error: error instanceof Error ? error.message : 'Rollout failed',
+            detail: error instanceof AgentRequestError ? error.detail : undefined,
+          };
+        }
+      }),
+    );
+    auditLog.record(context, {
+      action: dryRun ? 'agent.fleet-profile-dry-run' : 'agent.fleet-profile-rollout',
+      outcome: results.every((r) => r.ok) ? 'success' : 'failure',
+      targets: targets.map((t) => t.instanceId),
+      succeeded: results.filter((r) => r.ok).length,
+      failed: results.filter((r) => !r.ok).length,
+    });
+    return context.json({ results });
+  });
+
   // Snapshots & Reload
   app.get(`${root}/:instanceId/snapshots`, auth.ensureAuth, async (context) => {
     const denied = ensureCanManageSettings(context);

@@ -15,6 +15,7 @@ import {
   Server,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   XCircle,
@@ -35,7 +36,18 @@ import { apiUrl } from '../lib/basePath';
 import { sessionFetch } from '../lib/sessionFetch';
 import { ToastContext } from '../contexts/toast-context';
 
-type TabId = 'fleet' | 'audit' | 'hub' | 'rules' | 'snapshots';
+type TabId = 'fleet' | 'audit' | 'hub' | 'profiles' | 'rules' | 'snapshots';
+
+const SIGNAL_SCENARIOS_PROFILE_BLOCK = `name: ban_probing_and_time_based_ssh
+filters:
+  - Alert.GetScope() == "Ip" && Alert.GetScenario() in ["crowdsecurity/http-technology-probing", "crowdsecurity/ssh-time-based-bf", "crowdsecurity/ssh-time-based-bf_user-enum"]
+decisions:
+  - type: ban
+    duration: 4h
+duration_expr: Sprintf('%dh', (GetDecisionsCount(Alert.GetValue()) + 1) * 4)
+on_success: break
+---
+`;
 
 const POPULAR_HUB_ITEMS = new Set([
   'crowdsecurity/linux',
@@ -142,6 +154,12 @@ export function Nodes() {
   const [audit, setAudit] = useState<AgentAuditReport | null>(null);
   const [auditLoading, setAuditLoading] = useState(false);
 
+  // Profiles state
+  const [profilesContent, setProfilesContent] = useState('');
+  const [profilesLoading, setProfilesLoading] = useState(false);
+  const [profilesBusy, setProfilesBusy] = useState(false);
+  const [profilesResults, setProfilesResults] = useState<FleetRuleRolloutResult[] | null>(null);
+
   // Rules & Fleet rollout state
   const [rules, setRules] = useState<AgentRuleFile[]>([]);
   const [rulesLoading, setRulesLoading] = useState(false);
@@ -226,6 +244,19 @@ export function Nodes() {
     }
   }, [notify]);
 
+  const loadProfiles = useCallback(async (instanceId: string) => {
+    if (!instanceId) return;
+    setProfilesLoading(true);
+    try {
+      const data = await apiJson<{ content: string }>(`/api/agents/${encodeURIComponent(instanceId)}/profiles`);
+      setProfilesContent(data.content);
+    } catch (error) {
+      notify(`profiles.yaml nicht verfügbar: ${error instanceof Error ? error.message : String(error)}`, 'danger');
+    } finally {
+      setProfilesLoading(false);
+    }
+  }, [notify]);
+
   const loadRules = useCallback(async (instanceId: string) => {
     if (!instanceId) return;
     setRulesLoading(true);
@@ -259,11 +290,12 @@ export function Nodes() {
     const timer = window.setTimeout(() => {
       if (tab === 'audit') void loadAudit(selectedNodeId);
       if (tab === 'hub') void loadHub(selectedNodeId);
+      if (tab === 'profiles') void loadProfiles(selectedNodeId);
       if (tab === 'rules') void loadRules(selectedNodeId);
       if (tab === 'snapshots') void loadSnapshots(selectedNodeId);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [tab, selectedNodeId, statuses, loadAudit, loadHub, loadRules, loadSnapshots]);
+  }, [tab, selectedNodeId, statuses, loadAudit, loadHub, loadProfiles, loadRules, loadSnapshots]);
 
   const handleSaveNode = async (instanceId: string) => {
     const draft = drafts[instanceId];
@@ -392,6 +424,68 @@ export function Nodes() {
     }
   };
 
+  const handleApplyProgressivePreset = () => {
+    setProfilesContent((prev) => {
+      const updated = prev.replace(
+        /^#\s*(duration_expr:\s*Sprintf\(.*\))$/gm,
+        '$1',
+      );
+      if (updated !== prev) {
+        notify('Progressive Ban-Eskalation (duration_expr) im Editor aktiviert — jetzt testen & ausrollen!', 'info');
+        return updated;
+      }
+      if (!prev.includes('duration_expr:')) {
+        notify('duration_expr hinzugefügt — bitte prüfen, testen & ausrollen!', 'info');
+        return prev.replace(
+          /^(\s*duration:\s*4h\s*)$/gm,
+          "$1\nduration_expr: Sprintf('%dh', (GetDecisionsCount(Alert.GetValue()) + 1) * 4)",
+        );
+      }
+      notify('duration_expr ist bereits aktiv in profiles.yaml', 'info');
+      return prev;
+    });
+  };
+
+  const handleApplySignalBanPreset = () => {
+    setProfilesContent((prev) => {
+      if (prev.includes('ban_probing_and_time_based_ssh')) {
+        notify('Profil ban_probing_and_time_based_ssh ist bereits enthalten', 'info');
+        return prev;
+      }
+      notify('Profil für http-technology-probing & ssh-time-based-bf eingefügt — jetzt testen & ausrollen!', 'info');
+      return SIGNAL_SCENARIOS_PROFILE_BLOCK + prev;
+    });
+  };
+
+  const handleFleetProfilesRollout = async (dryRun: boolean) => {
+    if (rolloutTargets.length === 0) {
+      notify('Bitte mindestens einen Online-Node auswählen.', 'danger');
+      return;
+    }
+    setProfilesBusy(true);
+    setProfilesResults(null);
+    try {
+      const res = await apiJson<{ results: FleetRuleRolloutResult[] }>('/api/agents/fleet/profiles', {
+        method: 'POST',
+        body: JSON.stringify({
+          content: profilesContent,
+          dry_run: dryRun,
+          instanceIds: rolloutTargets,
+        }),
+      });
+      setProfilesResults(res.results);
+      const okCount = res.results.filter((r) => r.ok).length;
+      notify(
+        `${dryRun ? 'Trockentest (crowdsec -t)' : 'profiles.yaml Fleet-Rollout'}: ${okCount}/${res.results.length} Nodes erfolgreich`,
+        okCount === res.results.length ? 'success' : 'danger',
+      );
+    } catch (error) {
+      notify(`profiles.yaml Rollout fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
+    } finally {
+      setProfilesBusy(false);
+    }
+  };
+
   const handleFleetAgentUpdate = async () => {
     setUpdatingFleet(true);
     try {
@@ -479,6 +573,7 @@ export function Nodes() {
             { id: 'fleet', label: `Fleet & Setup (${onlineNodes.length}/${nodes.length})`, icon: Server },
             { id: 'audit', label: 'Server-Audit & Vorschläge', icon: Sparkles },
             { id: 'hub', label: 'Hub Manager (cscli)', icon: Package },
+            { id: 'profiles', label: 'Profiles (profiles.yaml)', icon: SlidersHorizontal },
             { id: 'rules', label: 'Custom Rules & Fleet Rollout', icon: FileCode2 },
             { id: 'snapshots', label: 'Snapshots & Rollback', icon: History },
           ] as const
@@ -998,6 +1093,137 @@ export function Nodes() {
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {/* TAB: Profiles (profiles.yaml) */}
+      {!loading && tab === 'profiles' && (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-gray-900 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="flex items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
+                  <SlidersHorizontal className="h-4 w-4 text-primary-500" />
+                  CrowdSec Profiles Editor (/etc/crowdsec/profiles.yaml)
+                </h2>
+                <p className="mt-1 text-xs text-gray-600 dark:text-gray-400">
+                  Steuert Ban-Dauern, progressive Eskalation für Wiederholungstäter und ob Signal-Szenarien aktiv gebannt werden. Vor jedem Schreiben wird ein Snapshot angelegt und <code>crowdsec -t</code> geprüft.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={profilesLoading || !statuses[selectedNodeId]?.online}
+                onClick={() => void loadProfiles(selectedNodeId)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 px-3 py-1.5 text-xs font-medium hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:hover:bg-gray-800"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${profilesLoading ? 'animate-spin' : ''}`} />
+                Von Node neu laden
+              </button>
+            </div>
+
+            {/* 1-Click Presets */}
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 p-3 dark:border-gray-800 dark:bg-gray-950">
+              <span className="text-xs font-semibold text-gray-600 dark:text-gray-400">1-Klick-Vorlagen:</span>
+              <button
+                type="button"
+                onClick={handleApplyProgressivePreset}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-primary-500/40 bg-primary-500/10 px-3 py-1.5 text-xs font-medium text-primary-700 hover:bg-primary-500/20 dark:text-primary-300"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                + Progressive Ban-Eskalation (4h → 8h → 12h ...)
+              </button>
+              <button
+                type="button"
+                onClick={handleApplySignalBanPreset}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+              >
+                <ShieldAlert className="h-3.5 w-3.5" />
+                + Probing &amp; Time-Based SSH aktiv bannen
+              </button>
+            </div>
+
+            {profilesLoading ? (
+              <p className="py-8 text-center text-sm text-gray-500">Lade profiles.yaml von {selectedNodeId}...</p>
+            ) : (
+              <textarea
+                rows={18}
+                value={profilesContent}
+                onChange={(e) => setProfilesContent(e.target.value)}
+                className="w-full rounded-lg border border-gray-300 bg-gray-50 p-3 font-mono text-xs text-gray-900 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-100"
+              />
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-gray-700 dark:text-gray-300">
+                Ziel-Server für Trockentest / Rollout
+              </label>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {onlineNodes.map((n) => {
+                  const checked = rolloutTargets.includes(n.instanceId);
+                  return (
+                    <label
+                      key={n.instanceId}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-xs dark:border-gray-700 dark:bg-gray-950"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          setRolloutTargets((prev) =>
+                            e.target.checked
+                              ? [...prev, n.instanceId]
+                              : prev.filter((id) => id !== n.instanceId),
+                          );
+                        }}
+                      />
+                      {n.instanceName}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={profilesBusy || !profilesContent.trim() || rolloutTargets.length === 0}
+                onClick={() => void handleFleetProfilesRollout(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 px-3.5 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
+              >
+                <Play className="h-4 w-4" />
+                Trockentest (crowdsec -t)
+              </button>
+              <button
+                type="button"
+                disabled={profilesBusy || !profilesContent.trim() || rolloutTargets.length === 0}
+                onClick={() => void handleFleetProfilesRollout(false)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-4 py-2 text-sm font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+              >
+                <Send className="h-4 w-4" />
+                Auf {rolloutTargets.length} Server ausrollen
+              </button>
+            </div>
+
+            {profilesResults && (
+              <div className="space-y-2 border-t border-gray-200 pt-3 dark:border-gray-800">
+                {profilesResults.map((r) => (
+                  <div
+                    key={r.instanceId}
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      r.ok
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300'
+                    }`}
+                  >
+                    <div className="font-semibold">
+                      {r.instanceName}: {r.ok ? (r.dry_run ? 'Trockentest OK' : 'Ausgerollt & neu geladen') : r.error}
+                    </div>
+                    {r.detail && <pre className="mt-1 whitespace-pre-wrap font-mono text-[11px]">{r.detail}</pre>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

@@ -33,6 +33,9 @@ export type AuditAction =
   | 'agent.hub-remove'
   | 'agent.rule-write'
   | 'agent.rule-delete'
+  | 'agent.profile-write'
+  | 'agent.fleet-profile-dry-run'
+  | 'agent.fleet-profile-rollout'
   | 'agent.snapshot-restore'
   | 'agent.service-reload';
 export type AuditOutcome = 'success' | 'partial' | 'failure' | 'queued';

@@ -139,6 +139,8 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/rules", a.withAuth(a.handleRulesList))
 	mux.HandleFunc("PUT /api/v1/rules", a.withAuth(a.handleRulesPut))
 	mux.HandleFunc("DELETE /api/v1/rules", a.withAuth(a.handleRulesDelete))
+	mux.HandleFunc("GET /api/v1/profiles", a.withAuth(a.handleProfilesGet))
+	mux.HandleFunc("PUT /api/v1/profiles", a.withAuth(a.handleProfilesPut))
 	mux.HandleFunc("GET /api/v1/snapshots", a.withAuth(a.handleSnapshotsList))
 	mux.HandleFunc("POST /api/v1/snapshots/{id}/restore", a.withAuth(a.handleSnapshotRestore))
 	mux.HandleFunc("POST /api/v1/service/reload", a.withAuth(a.handleServiceReload))
@@ -934,6 +936,104 @@ func (a *Agent) handleRulesDelete(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (a *Agent) handleProfilesGet(w http.ResponseWriter, _ *http.Request) {
+	target := filepath.Join(a.cfg.ConfigDir, "profiles.yaml")
+	data, err := os.ReadFile(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeError(w, http.StatusNotFound, "profiles.yaml not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "Failed to read profiles.yaml", err.Error())
+		return
+	}
+	info, _ := os.Stat(target)
+	updatedAt := ""
+	if info != nil {
+		updatedAt = info.ModTime().UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":       target,
+		"content":    string(data),
+		"updated_at": updatedAt,
+	})
+}
+
+type profilesPutRequest struct {
+	Content string `json:"content"`
+	DryRun  bool   `json:"dry_run"`
+}
+
+func (a *Agent) handleProfilesPut(w http.ResponseWriter, r *http.Request) {
+	var req profilesPutRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		writeError(w, http.StatusBadRequest, "profiles.yaml content must not be empty")
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	target := filepath.Join(a.cfg.ConfigDir, "profiles.yaml")
+	prevBytes, prevErr := os.ReadFile(target)
+	hadPrev := prevErr == nil
+
+	snapshotID := ""
+	if !req.DryRun {
+		snapshotID, _ = a.createSnapshot("profile", "profiles.yaml", hadPrev, prevBytes)
+	}
+
+	if err := os.WriteFile(target, []byte(req.Content), 0o644); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to write profiles.yaml", err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	rollback := func() {
+		if hadPrev {
+			_ = os.WriteFile(target, prevBytes, 0o644)
+		}
+	}
+
+	testOut, testErr := a.validateCrowdsecConfig(ctx)
+	if testErr != nil {
+		rollback()
+		writeError(w, http.StatusUnprocessableEntity, "CrowdSec config validation (crowdsec -t) failed; profiles.yaml rolled back", testOut)
+		return
+	}
+
+	if req.DryRun {
+		rollback()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"dry_run": true,
+			"output":  testOut,
+		})
+		return
+	}
+
+	reloadOut, reloadErr := a.reloadCrowdsec(ctx)
+	if reloadErr != nil {
+		rollback()
+		_, _ = a.reloadCrowdsec(ctx)
+		writeError(w, http.StatusInternalServerError, "CrowdSec reload failed; profiles.yaml rolled back", reloadOut)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"path":        target,
+		"snapshot_id": snapshotID,
+		"output":      testOut,
+	})
+}
+
 type SnapshotMeta struct {
 	ID        string `json:"id"`
 	Kind      string `json:"kind"`
@@ -1037,10 +1137,16 @@ func (a *Agent) handleSnapshotRestore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Corrupt snapshot file")
 		return
 	}
-	_, target, err := sanitizeRuleTarget(a.cfg.ConfigDir, meta.Kind, meta.Filename)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+	var target string
+	if meta.Kind == "profile" && meta.Filename == "profiles.yaml" {
+		target = filepath.Join(a.cfg.ConfigDir, "profiles.yaml")
+	} else {
+		var err error
+		_, target, err = sanitizeRuleTarget(a.cfg.ConfigDir, meta.Kind, meta.Filename)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	if meta.Existed {

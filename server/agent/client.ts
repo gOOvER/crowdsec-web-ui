@@ -112,6 +112,18 @@ export const agentClient = {
       30_000,
     ),
 
+  getProfiles: (node: StoredAgentNode) =>
+    requestAgent<{ path: string; content: string; updated_at: string }>(node, 'GET', '/api/v1/profiles', undefined, 15_000),
+
+  putProfiles: (node: StoredAgentNode, payload: { content: string; dry_run?: boolean }) =>
+    requestAgent<{ ok: boolean; dry_run?: boolean; path?: string; snapshot_id?: string; output?: string }>(
+      node,
+      'PUT',
+      '/api/v1/profiles',
+      payload,
+      30_000,
+    ),
+
   listSnapshots: (node: StoredAgentNode) =>
     requestAgent<{ snapshots: AgentSnapshotMeta[] }>(node, 'GET', '/api/v1/snapshots', undefined, 15_000),
 
