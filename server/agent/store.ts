@@ -31,11 +31,42 @@ export function normalizeAgentUrl(raw: string): string {
   return parsed.toString().replace(/\/+$/, '');
 }
 
+function readEnvAgents(): Record<string, StoredAgentNode> {
+  const raw = process.env.CONFIG_AGENTS?.trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return {};
+    const out: Record<string, StoredAgentNode> = {};
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const instanceId = typeof rec.instanceId === 'string' ? rec.instanceId.trim() : '';
+      const url = typeof rec.url === 'string' ? rec.url.trim() : '';
+      const token = typeof rec.token === 'string' ? rec.token.trim() : '';
+      if (!instanceId || !url || token.length < 16) continue;
+      try {
+        out[instanceId] = {
+          instanceId,
+          url: normalizeAgentUrl(url),
+          token,
+          enabled: rec.enabled !== false,
+        };
+      } catch {
+        // skip invalid env entries
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 export function createAgentNodeStore(
   database: CrowdsecDatabase,
   secretStore: NotificationSecretStore,
 ): AgentNodeStore {
-  function readAll(): Record<string, StoredAgentNode> {
+  function readSaved(): Record<string, StoredAgentNode> {
     const raw = database.getMeta(AGENTS_META_KEY)?.value;
     if (!raw) return {};
     try {
@@ -60,6 +91,10 @@ export function createAgentNodeStore(
     }
   }
 
+  function readAll(): Record<string, StoredAgentNode> {
+    return { ...readEnvAgents(), ...readSaved() };
+  }
+
   function persist(map: Record<string, StoredAgentNode>): void {
     const hasSecrets = Object.values(map).some((n) => Boolean(n.token));
     const serialized = secretStore.serializeConfig({ nodes: map }, hasSecrets && secretStore.hasKey());
@@ -75,8 +110,8 @@ export function createAgentNodeStore(
     },
     upsert({ instanceId, url, token, enabled }) {
       const normalizedUrl = normalizeAgentUrl(url);
-      const all = readAll();
-      const existing = all[instanceId];
+      const saved = readSaved();
+      const existing = readAll()[instanceId];
       const nextToken = token !== undefined && token.trim() !== ''
         ? token.trim()
         : (existing?.token ?? '');
@@ -89,15 +124,15 @@ export function createAgentNodeStore(
         token: nextToken,
         enabled: enabled ?? existing?.enabled ?? true,
       };
-      all[instanceId] = next;
-      persist(all);
+      saved[instanceId] = next;
+      persist(saved);
       return next;
     },
     remove(instanceId) {
-      const all = readAll();
-      if (!all[instanceId]) return false;
-      delete all[instanceId];
-      persist(all);
+      const saved = readSaved();
+      if (!saved[instanceId]) return false;
+      delete saved[instanceId];
+      persist(saved);
       return true;
     },
   };
