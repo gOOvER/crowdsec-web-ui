@@ -40,7 +40,10 @@ async function requestAgent<T>(
     const text = await response.text();
     let parsed: Record<string, unknown> | null = null;
     try {
-      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+      const decoded: unknown = text ? JSON.parse(text) : null;
+      if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+        parsed = decoded as Record<string, unknown>;
+      }
     } catch {
       parsed = null;
     }
@@ -51,7 +54,10 @@ async function requestAgent<T>(
       const detail = typeof parsed?.detail === 'string' ? parsed.detail : undefined;
       throw new AgentRequestError(msg, response.status, detail);
     }
-    return (parsed ?? {}) as T;
+    if (!parsed) {
+      throw new AgentRequestError('Agent returned invalid or non-object JSON response', 502);
+    }
+    return parsed as T;
   } catch (error) {
     if (error instanceof AgentRequestError) throw error;
     if (error instanceof Error && error.name === 'AbortError') {

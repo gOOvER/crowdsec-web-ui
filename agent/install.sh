@@ -31,10 +31,9 @@ case "$ARCH" in
 esac
 
 if [[ "$AGENT_VERSION" == "latest" ]]; then
-  DOWNLOAD_URL="https://github.com/${AGENT_REPO}/releases/latest/download/crowdsec-node-agent-linux-${GOARCH}"
-else
-  DOWNLOAD_URL="https://github.com/${AGENT_REPO}/releases/download/${AGENT_VERSION}/crowdsec-node-agent-linux-${GOARCH}"
+  AGENT_VERSION="agent-latest"
 fi
+DOWNLOAD_URL="https://github.com/${AGENT_REPO}/releases/download/${AGENT_VERSION}/crowdsec-node-agent-linux-${GOARCH}"
 
 echo "==> Downloading crowdsec-node-agent (${GOARCH}) from ${DOWNLOAD_URL}"
 curl -fsSL "$DOWNLOAD_URL" -o "${BIN_PATH}.tmp"
@@ -48,10 +47,21 @@ if [[ -f "$ENV_PATH" ]]; then
   AGENT_TOKEN="${AGENT_TOKEN:-}"
 else
   AGENT_TOKEN="$(openssl rand -hex 24)"
+  ALLOWED_IPS_LIST="127.0.0.1,172.17.0.1"
+  if [[ -n "$ALLOWED_IP" ]]; then
+    ALLOWED_IPS_LIST="${ALLOWED_IPS_LIST},${ALLOWED_IP}"
+  fi
+  AUTOUPDATE_ENABLED="true"
+  if [[ "$AGENT_VERSION" != "agent-latest" ]]; then
+    AUTOUPDATE_ENABLED="false"
+  fi
   cat > "$ENV_PATH" <<EOF
 AGENT_LISTEN=0.0.0.0:${AGENT_PORT}
 AGENT_TOKEN=${AGENT_TOKEN}
-AGENT_ALLOWED_IPS=127.0.0.1,172.17.0.1,${ALLOWED_IP}
+AGENT_ALLOWED_IPS=${ALLOWED_IPS_LIST}
+AGENT_UPDATE_REPO=${AGENT_REPO}
+AGENT_UPDATE_TAG=${AGENT_VERSION}
+AGENT_AUTOUPDATE=${AUTOUPDATE_ENABLED}
 CROWDSEC_CONFIG_DIR=/etc/crowdsec
 CROWDSEC_SNAPSHOT_DIR=/var/lib/crowdsec-node-agent/snapshots
 EOF
@@ -82,7 +92,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now crowdsec-node-agent.service
+systemctl enable crowdsec-node-agent.service
+systemctl restart crowdsec-node-agent.service
 
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
   echo "==> Adding UFW rule: allow ${ALLOWED_IP} -> ${AGENT_PORT}/tcp"

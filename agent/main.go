@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -823,10 +824,15 @@ func (a *Agent) handleRulesPut(w http.ResponseWriter, r *http.Request) {
 
 	snapshotID := ""
 	if !req.DryRun {
-		snapshotID, _ = a.createSnapshot(req.Kind, filename, hadPrev, prevBytes)
+		var snapErr error
+		snapshotID, snapErr = a.createSnapshot(req.Kind, filename, hadPrev, prevBytes)
+		if snapErr != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to create recovery snapshot before modifying rule", snapErr.Error())
+			return
+		}
 	}
 
-	if err := os.WriteFile(target, []byte(req.Content), 0o644); err != nil {
+	if err := writeFileAtomic(target, []byte(req.Content), 0o644); err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to write rule file", err.Error())
 		return
 	}
@@ -837,7 +843,7 @@ func (a *Agent) handleRulesPut(w http.ResponseWriter, r *http.Request) {
 	testOut, testErr := a.validateCrowdsecConfig(ctx)
 	rollback := func() {
 		if hadPrev {
-			_ = os.WriteFile(target, prevBytes, 0o644)
+			_ = writeFileAtomic(target, prevBytes, 0o644)
 		} else {
 			_ = os.Remove(target)
 		}
@@ -908,7 +914,11 @@ func (a *Agent) handleRulesDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snapshotID, _ := a.createSnapshot(req.Kind, filename, true, prevBytes)
+	snapshotID, snapErr := a.createSnapshot(req.Kind, filename, true, prevBytes)
+	if snapErr != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to create recovery snapshot before deleting rule", snapErr.Error())
+		return
+	}
 	if err := os.Remove(target); err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to delete rule file", err.Error())
 		return
@@ -918,12 +928,12 @@ func (a *Agent) handleRulesDelete(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if testOut, testErr := a.validateCrowdsecConfig(ctx); testErr != nil {
-		_ = os.WriteFile(target, prevBytes, 0o644)
+		_ = writeFileAtomic(target, prevBytes, 0o644)
 		writeError(w, http.StatusUnprocessableEntity, "CrowdSec config validation failed after delete; restored file", testOut)
 		return
 	}
 	if reloadOut, reloadErr := a.reloadCrowdsec(ctx); reloadErr != nil {
-		_ = os.WriteFile(target, prevBytes, 0o644)
+		_ = writeFileAtomic(target, prevBytes, 0o644)
 		_, _ = a.reloadCrowdsec(ctx)
 		writeError(w, http.StatusInternalServerError, "CrowdSec reload failed after delete; restored file", reloadOut)
 		return
@@ -982,12 +992,22 @@ func (a *Agent) handleProfilesPut(w http.ResponseWriter, r *http.Request) {
 	prevBytes, prevErr := os.ReadFile(target)
 	hadPrev := prevErr == nil
 
-	snapshotID := ""
-	if !req.DryRun {
-		snapshotID, _ = a.createSnapshot("profile", "profiles.yaml", hadPrev, prevBytes)
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to prepare config directory", err.Error())
+		return
 	}
 
-	if err := os.WriteFile(target, []byte(req.Content), 0o644); err != nil {
+	snapshotID := ""
+	if !req.DryRun {
+		var snapErr error
+		snapshotID, snapErr = a.createSnapshot("profile", "profiles.yaml", hadPrev, prevBytes)
+		if snapErr != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to create recovery snapshot before modifying profiles.yaml", snapErr.Error())
+			return
+		}
+	}
+
+	if err := writeFileAtomic(target, []byte(req.Content), 0o644); err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to write profiles.yaml", err.Error())
 		return
 	}
@@ -997,7 +1017,9 @@ func (a *Agent) handleProfilesPut(w http.ResponseWriter, r *http.Request) {
 
 	rollback := func() {
 		if hadPrev {
-			_ = os.WriteFile(target, prevBytes, 0o644)
+			_ = writeFileAtomic(target, prevBytes, 0o644)
+		} else {
+			_ = os.Remove(target)
 		}
 	}
 
@@ -1048,24 +1070,54 @@ func (a *Agent) createSnapshot(kind, filename string, existed bool, prev []byte)
 		return "", err
 	}
 	safeBase := strings.TrimSuffix(strings.TrimSuffix(filename, ".yaml"), ".yml")
-	id := fmt.Sprintf("%s-%s-%s", time.Now().UTC().Format("20060102-150405"), kind, safeBase)
-	meta := SnapshotMeta{
-		ID:        id,
-		Kind:      kind,
-		Filename:  filename,
-		Existed:   existed,
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
-		Content:   string(prev),
+	// Keep suffix well within snapshotPattern's 80-char limit (6 hex + "-" + kind + "-" + safeBase)
+	maxBaseLen := 80 - 7 - len(kind) - 1
+	if maxBaseLen > 0 && len(safeBase) > maxBaseLen {
+		safeBase = safeBase[:maxBaseLen]
 	}
-	raw, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		return "", err
+
+	now := time.Now().UTC()
+	for attempt := 0; attempt < 5; attempt++ {
+		var rnd [3]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return "", err
+		}
+		suffix := hex.EncodeToString(rnd[:])
+		id := fmt.Sprintf("%s-%s-%s-%s", now.Format("20060102-150405"), suffix, kind, safeBase)
+		meta := SnapshotMeta{
+			ID:        id,
+			Kind:      kind,
+			Filename:  filename,
+			Existed:   existed,
+			CreatedAt: now.Format(time.RFC3339Nano),
+			Content:   string(prev),
+		}
+		raw, err := json.MarshalIndent(meta, "", "  ")
+		if err != nil {
+			return "", err
+		}
+		snapPath := filepath.Join(a.cfg.SnapshotDir, id+".json")
+		f, err := os.OpenFile(snapPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return "", err
+		}
+		_, writeErr := f.Write(raw)
+		closeErr := f.Close()
+		if writeErr != nil {
+			_ = os.Remove(snapPath)
+			return "", writeErr
+		}
+		if closeErr != nil {
+			_ = os.Remove(snapPath)
+			return "", closeErr
+		}
+		a.pruneSnapshots(30)
+		return id, nil
 	}
-	if err := os.WriteFile(filepath.Join(a.cfg.SnapshotDir, id+".json"), raw, 0o600); err != nil {
-		return "", err
-	}
-	a.pruneSnapshots(30)
-	return id, nil
+	return "", errors.New("failed to allocate unique snapshot ID")
 }
 
 func (a *Agent) pruneSnapshots(maxKeep int) {
@@ -1149,28 +1201,44 @@ func (a *Agent) handleSnapshotRestore(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	prevBytes, prevErr := os.ReadFile(target)
+	hadPrev := prevErr == nil
+	rollback := func() {
+		if hadPrev {
+			_ = writeFileAtomic(target, prevBytes, 0o644)
+		} else {
+			_ = os.Remove(target)
+		}
+	}
+
 	if meta.Existed {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			writeError(w, http.StatusInternalServerError, "Failed to prepare target directory", err.Error())
 			return
 		}
-		if err := os.WriteFile(target, []byte(meta.Content), 0o644); err != nil {
+		if err := writeFileAtomic(target, []byte(meta.Content), 0o644); err != nil {
 			writeError(w, http.StatusInternalServerError, "Failed to restore rule file", err.Error())
 			return
 		}
 	} else {
-		_ = os.Remove(target)
+		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+			writeError(w, http.StatusInternalServerError, "Failed to remove rule file during restore", err.Error())
+			return
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
 	if testOut, testErr := a.validateCrowdsecConfig(ctx); testErr != nil {
-		writeError(w, http.StatusUnprocessableEntity, "Snapshot restored, but crowdsec -t failed", testOut)
+		rollback()
+		writeError(w, http.StatusUnprocessableEntity, "Snapshot restore failed crowdsec -t; rolled back", testOut)
 		return
 	}
 	if reloadOut, reloadErr := a.reloadCrowdsec(ctx); reloadErr != nil {
-		writeError(w, http.StatusInternalServerError, "Snapshot restored, but CrowdSec reload failed", reloadOut)
+		rollback()
+		_, _ = a.reloadCrowdsec(ctx)
+		writeError(w, http.StatusInternalServerError, "Snapshot restore failed CrowdSec reload; rolled back", reloadOut)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restored": meta.ID, "filename": meta.Filename})
@@ -1370,8 +1438,45 @@ func (a *Agent) startAutoUpdateLoop() {
 	}()
 }
 
+func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".cs-agent-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
+
 func (a *Agent) validateCrowdsecConfig(ctx context.Context) (string, error) {
-	stdout, stderr, err := a.runner.Run(ctx, a.cfg.CrowdsecBin, "-t")
+	configPath := filepath.Join(a.cfg.ConfigDir, "config.yaml")
+	stdout, stderr, err := a.runner.Run(ctx, a.cfg.CrowdsecBin, "-c", configPath, "-t")
 	combined := strings.TrimSpace(stdout + "\n" + stderr)
 	return combined, err
 }

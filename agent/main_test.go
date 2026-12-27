@@ -21,7 +21,14 @@ type fakeRunner struct {
 
 func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (string, string, error) {
 	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
-	if name == "crowdsec" && len(args) > 0 && args[0] == "-t" {
+	hasTestFlag := false
+	for _, arg := range args {
+		if arg == "-t" {
+			hasTestFlag = true
+			break
+		}
+	}
+	if name == "crowdsec" && hasTestFlag {
 		if f.failTest {
 			return "", "invalid yaml syntax", errors.New("exit status 1")
 		}
@@ -154,5 +161,83 @@ func TestRuleValidationAndRollback(t *testing.T) {
 	afterRollback, _ := os.ReadFile(writtenPath)
 	if string(afterRollback) != string(data) {
 		t.Fatalf("expected rollback to preserve previous content, got %q", string(afterRollback))
+	}
+
+	// Ensure crowdsec -t received explicit -c <configDir>/config.yaml
+	expectedConfigFlag := "-c " + filepath.Join(cfgDir, "config.yaml") + " -t"
+	foundConfigFlag := false
+	for _, call := range runner.calls {
+		if strings.Contains(call, expectedConfigFlag) {
+			foundConfigFlag = true
+			break
+		}
+	}
+	if !foundConfigFlag {
+		t.Fatalf("expected crowdsec validation call to include %q, calls=%v", expectedConfigFlag, runner.calls)
+	}
+}
+
+func TestProfilesDryRunAndSnapshotRestoreRollback(t *testing.T) {
+	runner := &fakeRunner{}
+	agent, cfgDir := newTestAgent(t, runner)
+	h := agent.Handler()
+
+	// Dry-run profiles.yaml when file did not previously exist must remove temp file
+	dryBody, _ := json.Marshal(map[string]any{
+		"content": "name: default_ip_remediation\n",
+		"dry_run": true,
+	})
+	req := httptest.NewRequest("PUT", "/api/v1/profiles", bytes.NewReader(dryBody))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer super-secret-test-token-1234567890")
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("expected 200 on profiles dry-run, got %d: %s", res.Code, res.Body.String())
+	}
+	profilesPath := filepath.Join(cfgDir, "profiles.yaml")
+	if _, err := os.Stat(profilesPath); !os.IsNotExist(err) {
+		t.Fatalf("expected profiles.yaml to be removed after dry-run when it did not previously exist")
+	}
+
+	// Write v1 and v2 rapidly -> must produce 2 distinct snapshots
+	writeRule := func(content string) string {
+		b, _ := json.Marshal(map[string]any{
+			"kind":     "scenario",
+			"filename": "rapid.yaml",
+			"content":  content,
+		})
+		r := httptest.NewRequest("PUT", "/api/v1/rules", bytes.NewReader(b))
+		r.RemoteAddr = "127.0.0.1:1234"
+		r.Header.Set("Authorization", "Bearer super-secret-test-token-1234567890")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 on rapid rule write, got %d: %s", w.Code, w.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return out["snapshot_id"].(string)
+	}
+	snap1 := writeRule("type: leaky\nname: custom/v1\n")
+	snap2 := writeRule("type: leaky\nname: custom/v2\n")
+	if snap1 == snap2 {
+		t.Fatalf("expected unique snapshot IDs for rapid mutations, both were %q", snap1)
+	}
+
+	// Snapshot restore that fails crowdsec -t must roll back to v2
+	runner.failTest = true
+	req = httptest.NewRequest("POST", "/api/v1/snapshots/"+snap2+"/restore", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer super-secret-test-token-1234567890")
+	res = httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+	if res.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on failing snapshot restore, got %d", res.Code)
+	}
+	rulePath := filepath.Join(cfgDir, "scenarios", "custom-rapid.yaml")
+	after, _ := os.ReadFile(rulePath)
+	if !strings.Contains(string(after), "custom/v2") {
+		t.Fatalf("expected snapshot restore rollback to keep v2, got %q", string(after))
 	}
 }
