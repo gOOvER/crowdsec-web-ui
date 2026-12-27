@@ -1,0 +1,827 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	version   = "0.1.0"
+	commitSHA = "dev"
+	buildDate = "unknown"
+)
+
+var (
+	hubNamePattern  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$`)
+	ruleFilePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}\.ya?ml$`)
+	snapshotPattern = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}-[a-z0-9_-]{1,80}$`)
+)
+
+type ruleKindSpec struct {
+	Subdir string
+}
+
+var allowedRuleKinds = map[string]ruleKindSpec{
+	"scenario":     {Subdir: "scenarios"},
+	"parser":       {Subdir: filepath.Join("parsers", "s02-enrich")},
+	"postoverflow": {Subdir: filepath.Join("postoverflows", "s01-whitelist")},
+	"acquisition":  {Subdir: "acquis.d"},
+}
+
+var allowedHubTypes = map[string]bool{
+	"collections":   true,
+	"scenarios":     true,
+	"parsers":       true,
+	"postoverflows": true,
+}
+
+type CommandRunner interface {
+	Run(ctx context.Context, name string, args ...string) (stdout string, stderr string, err error)
+}
+
+type OSCommandRunner struct{}
+
+func (OSCommandRunner) Run(ctx context.Context, name string, args ...string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), err
+}
+
+type AgentConfig struct {
+	ListenAddr   string
+	Token        string
+	AllowedIPs   []string
+	ConfigDir    string
+	SnapshotDir  string
+	CscliBin     string
+	CrowdsecBin  string
+	SystemctlBin string
+}
+
+type Agent struct {
+	cfg       AgentConfig
+	runner    CommandRunner
+	startedAt time.Time
+	mu        sync.Mutex
+}
+
+func NewAgent(cfg AgentConfig, runner CommandRunner) *Agent {
+	if runner == nil {
+		runner = OSCommandRunner{}
+	}
+	if cfg.ConfigDir == "" {
+		cfg.ConfigDir = "/etc/crowdsec"
+	}
+	if cfg.SnapshotDir == "" {
+		cfg.SnapshotDir = "/var/lib/crowdsec-node-agent/snapshots"
+	}
+	if cfg.CscliBin == "" {
+		cfg.CscliBin = "cscli"
+	}
+	if cfg.CrowdsecBin == "" {
+		cfg.CrowdsecBin = "crowdsec"
+	}
+	if cfg.SystemctlBin == "" {
+		cfg.SystemctlBin = "systemctl"
+	}
+	return &Agent{
+		cfg:       cfg,
+		runner:    runner,
+		startedAt: time.Now().UTC(),
+	}
+}
+
+func (a *Agent) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", a.handleHealth)
+	mux.HandleFunc("GET /api/v1/status", a.withAuth(a.handleStatus))
+	mux.HandleFunc("GET /api/v1/hub", a.withAuth(a.handleHubList))
+	mux.HandleFunc("POST /api/v1/hub/update", a.withAuth(a.handleHubUpdate))
+	mux.HandleFunc("POST /api/v1/hub/upgrade", a.withAuth(a.handleHubUpgrade))
+	mux.HandleFunc("POST /api/v1/hub/install", a.withAuth(a.handleHubInstall))
+	mux.HandleFunc("POST /api/v1/hub/remove", a.withAuth(a.handleHubRemove))
+	mux.HandleFunc("GET /api/v1/rules", a.withAuth(a.handleRulesList))
+	mux.HandleFunc("PUT /api/v1/rules", a.withAuth(a.handleRulesPut))
+	mux.HandleFunc("DELETE /api/v1/rules", a.withAuth(a.handleRulesDelete))
+	mux.HandleFunc("GET /api/v1/snapshots", a.withAuth(a.handleSnapshotsList))
+	mux.HandleFunc("POST /api/v1/snapshots/{id}/restore", a.withAuth(a.handleSnapshotRestore))
+	mux.HandleFunc("POST /api/v1/service/reload", a.withAuth(a.handleServiceReload))
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string, detail ...string) {
+	body := map[string]any{"error": msg}
+	if len(detail) > 0 && strings.TrimSpace(detail[0]) != "" {
+		body["detail"] = strings.TrimSpace(detail[0])
+	}
+	writeJSON(w, status, body)
+}
+
+func (a *Agent) checkIP(remoteAddr string) bool {
+	if len(a.cfg.AllowedIPs) == 0 {
+		return true
+	}
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil {
+		return false
+	}
+	for _, entry := range a.cfg.AllowedIPs {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if _, cidr, err := net.ParseCIDR(entry); err == nil && cidr.Contains(ip) {
+				return true
+			}
+		} else if allowed := net.ParseIP(entry); allowed != nil && allowed.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) withAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !a.checkIP(r.RemoteAddr) {
+			writeError(w, http.StatusForbidden, "Source IP not allowed")
+			return
+		}
+		header := r.Header.Get("Authorization")
+		if !strings.HasPrefix(header, "Bearer ") {
+			writeError(w, http.StatusUnauthorized, "Missing Bearer token")
+			return
+		}
+		provided := strings.TrimPrefix(header, "Bearer ")
+		if len(a.cfg.Token) < 16 || subtle.ConstantTimeCompare([]byte(provided), []byte(a.cfg.Token)) != 1 {
+			writeError(w, http.StatusUnauthorized, "Invalid token")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (a *Agent) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "ok",
+		"version":    version,
+		"commit":     commitSHA,
+		"build_date": buildDate,
+	})
+}
+
+func (a *Agent) handleStatus(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	hostname, _ := os.Hostname()
+	csVersionOut, _, _ := a.runner.Run(ctx, a.cfg.CscliBin, "version")
+	csVersion := extractCrowdsecVersion(csVersionOut)
+
+	crowdsecState := a.serviceState(ctx, "crowdsec")
+	bouncerState := a.serviceState(ctx, "crowdsec-firewall-bouncer")
+
+	var bouncers json.RawMessage = json.RawMessage("[]")
+	if out, _, err := a.runner.Run(ctx, a.cfg.CscliBin, "bouncers", "list", "-o", "json"); err == nil && json.Valid([]byte(out)) {
+		bouncers = json.RawMessage(strings.TrimSpace(out))
+	}
+
+	var machines json.RawMessage = json.RawMessage("[]")
+	if out, _, err := a.runner.Run(ctx, a.cfg.CscliBin, "machines", "list", "-o", "json"); err == nil && json.Valid([]byte(out)) {
+		machines = json.RawMessage(strings.TrimSpace(out))
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"hostname":         hostname,
+		"agent_version":    version,
+		"agent_commit":     commitSHA,
+		"os":               runtime.GOOS,
+		"arch":             runtime.GOARCH,
+		"uptime_seconds":   int64(time.Since(a.startedAt).Seconds()),
+		"crowdsec_version": csVersion,
+		"services": map[string]string{
+			"crowdsec":                  crowdsecState,
+			"crowdsec-firewall-bouncer": bouncerState,
+		},
+		"bouncers": bouncers,
+		"machines": machines,
+	})
+}
+
+func extractCrowdsecVersion(raw string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "version:") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "version:"))
+		}
+	}
+	return strings.TrimSpace(strings.Split(raw, "\n")[0])
+}
+
+func (a *Agent) serviceState(ctx context.Context, unit string) string {
+	out, _, err := a.runner.Run(ctx, a.cfg.SystemctlBin, "is-active", unit)
+	state := strings.TrimSpace(out)
+	if state == "" && err != nil {
+		return "unknown"
+	}
+	return state
+}
+
+func (a *Agent) handleHubList(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	out, stderr, err := a.runner.Run(ctx, a.cfg.CscliBin, "hub", "list", "-o", "json")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to list CrowdSec hub items", stderr)
+		return
+	}
+	if !json.Valid([]byte(out)) {
+		writeError(w, http.StatusBadGateway, "Invalid JSON from cscli hub list", out)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(out))
+}
+
+func (a *Agent) handleHubUpdate(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+
+	stdout, stderr, err := a.runner.Run(ctx, a.cfg.CscliBin, "hub", "update")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "cscli hub update failed", stderr+"\n"+stdout)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(stdout + "\n" + stderr)})
+}
+
+func (a *Agent) handleHubUpgrade(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+
+	stdout, stderr, err := a.runner.Run(ctx, a.cfg.CscliBin, "hub", "upgrade")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "cscli hub upgrade failed", stderr+"\n"+stdout)
+		return
+	}
+	reloadOut, reloadErr := a.reloadCrowdsec(ctx)
+	if reloadErr != nil {
+		writeError(w, http.StatusInternalServerError, "Hub upgraded, but CrowdSec reload failed", reloadOut)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(stdout + "\n" + stderr)})
+}
+
+type hubActionRequest struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+}
+
+func validateHubAction(req hubActionRequest) error {
+	if !allowedHubTypes[req.Type] {
+		return errors.New("type must be one of: collections, scenarios, parsers, postoverflows")
+	}
+	if !hubNamePattern.MatchString(req.Name) || strings.Contains(req.Name, "..") {
+		return errors.New("invalid hub item name")
+	}
+	return nil
+}
+
+func (a *Agent) handleHubInstall(w http.ResponseWriter, r *http.Request) {
+	var req hubActionRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	if err := validateHubAction(req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+
+	stdout, stderr, err := a.runner.Run(ctx, a.cfg.CscliBin, req.Type, "install", req.Name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to install %s/%s", req.Type, req.Name), stderr+"\n"+stdout)
+		return
+	}
+	if reloadOut, reloadErr := a.reloadCrowdsec(ctx); reloadErr != nil {
+		writeError(w, http.StatusInternalServerError, "Installed item, but CrowdSec reload failed", reloadOut)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(stdout + "\n" + stderr)})
+}
+
+func (a *Agent) handleHubRemove(w http.ResponseWriter, r *http.Request) {
+	var req hubActionRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	if err := validateHubAction(req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+
+	stdout, stderr, err := a.runner.Run(ctx, a.cfg.CscliBin, req.Type, "remove", req.Name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to remove %s/%s", req.Type, req.Name), stderr+"\n"+stdout)
+		return
+	}
+	if reloadOut, reloadErr := a.reloadCrowdsec(ctx); reloadErr != nil {
+		writeError(w, http.StatusInternalServerError, "Removed item, but CrowdSec reload failed", reloadOut)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(stdout + "\n" + stderr)})
+}
+
+type RuleFile struct {
+	Kind      string `json:"kind"`
+	Filename  string `json:"filename"`
+	Path      string `json:"path"`
+	Content   string `json:"content"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+func sanitizeRuleTarget(configDir, kind, filename string) (string, string, error) {
+	spec, ok := allowedRuleKinds[kind]
+	if !ok {
+		return "", "", errors.New("kind must be one of: scenario, parser, postoverflow, acquisition")
+	}
+	filename = strings.ToLower(strings.TrimSpace(filename))
+	if !strings.HasPrefix(filename, "custom-") {
+		filename = "custom-" + filename
+	}
+	if !ruleFilePattern.MatchString(filename) || strings.Contains(filename, "..") || strings.ContainsAny(filename, `/\`) {
+		return "", "", errors.New("invalid filename: use lowercase letters, digits, dashes, underscores ending in .yaml")
+	}
+	dir := filepath.Join(configDir, spec.Subdir)
+	target := filepath.Join(dir, filename)
+	rel, err := filepath.Rel(dir, target)
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", "", errors.New("path traversal blocked")
+	}
+	return filename, target, nil
+}
+
+func (a *Agent) handleRulesList(w http.ResponseWriter, _ *http.Request) {
+	rules := make([]RuleFile, 0)
+	for kind, spec := range allowedRuleKinds {
+		dir := filepath.Join(a.cfg.ConfigDir, spec.Subdir)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasPrefix(name, "custom-") || (!strings.HasSuffix(name, ".yaml") && !strings.HasSuffix(name, ".yml")) {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			data, err := os.ReadFile(full)
+			if err != nil {
+				continue
+			}
+			info, _ := entry.Info()
+			updatedAt := ""
+			if info != nil {
+				updatedAt = info.ModTime().UTC().Format(time.RFC3339)
+			}
+			rules = append(rules, RuleFile{
+				Kind:      kind,
+				Filename:  name,
+				Path:      full,
+				Content:   string(data),
+				UpdatedAt: updatedAt,
+			})
+		}
+	}
+	sort.Slice(rules, func(i, j int) bool {
+		if rules[i].Kind != rules[j].Kind {
+			return rules[i].Kind < rules[j].Kind
+		}
+		return rules[i].Filename < rules[j].Filename
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+}
+
+type rulePutRequest struct {
+	Kind     string `json:"kind"`
+	Filename string `json:"filename"`
+	Content  string `json:"content"`
+	DryRun   bool   `json:"dry_run"`
+}
+
+func (a *Agent) handleRulesPut(w http.ResponseWriter, r *http.Request) {
+	var req rulePutRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		writeError(w, http.StatusBadRequest, "Rule content must not be empty")
+		return
+	}
+	filename, target, err := sanitizeRuleTarget(a.cfg.ConfigDir, req.Kind, req.Filename)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to create rule directory", err.Error())
+		return
+	}
+
+	prevBytes, prevErr := os.ReadFile(target)
+	hadPrev := prevErr == nil
+
+	snapshotID := ""
+	if !req.DryRun {
+		snapshotID, _ = a.createSnapshot(req.Kind, filename, hadPrev, prevBytes)
+	}
+
+	if err := os.WriteFile(target, []byte(req.Content), 0o644); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to write rule file", err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	testOut, testErr := a.validateCrowdsecConfig(ctx)
+	rollback := func() {
+		if hadPrev {
+			_ = os.WriteFile(target, prevBytes, 0o644)
+		} else {
+			_ = os.Remove(target)
+		}
+	}
+
+	if testErr != nil {
+		rollback()
+		writeError(w, http.StatusUnprocessableEntity, "CrowdSec config validation (crowdsec -t) failed; changes rolled back", testOut)
+		return
+	}
+
+	if req.DryRun {
+		rollback()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"dry_run":  true,
+			"filename": filename,
+			"output":   testOut,
+		})
+		return
+	}
+
+	reloadOut, reloadErr := a.reloadCrowdsec(ctx)
+	if reloadErr != nil {
+		rollback()
+		_, _ = a.reloadCrowdsec(ctx)
+		writeError(w, http.StatusInternalServerError, "CrowdSec reload failed; changes rolled back", reloadOut)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"kind":        req.Kind,
+		"filename":    filename,
+		"path":        target,
+		"snapshot_id": snapshotID,
+		"output":      testOut,
+	})
+}
+
+type ruleDeleteRequest struct {
+	Kind     string `json:"kind"`
+	Filename string `json:"filename"`
+}
+
+func (a *Agent) handleRulesDelete(w http.ResponseWriter, r *http.Request) {
+	var req ruleDeleteRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+	filename, target, err := sanitizeRuleTarget(a.cfg.ConfigDir, req.Kind, req.Filename)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	prevBytes, err := os.ReadFile(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeError(w, http.StatusNotFound, "Rule file not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "Failed to read rule file", err.Error())
+		return
+	}
+
+	snapshotID, _ := a.createSnapshot(req.Kind, filename, true, prevBytes)
+	if err := os.Remove(target); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to delete rule file", err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	if testOut, testErr := a.validateCrowdsecConfig(ctx); testErr != nil {
+		_ = os.WriteFile(target, prevBytes, 0o644)
+		writeError(w, http.StatusUnprocessableEntity, "CrowdSec config validation failed after delete; restored file", testOut)
+		return
+	}
+	if reloadOut, reloadErr := a.reloadCrowdsec(ctx); reloadErr != nil {
+		_ = os.WriteFile(target, prevBytes, 0o644)
+		_, _ = a.reloadCrowdsec(ctx)
+		writeError(w, http.StatusInternalServerError, "CrowdSec reload failed after delete; restored file", reloadOut)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"filename":    filename,
+		"snapshot_id": snapshotID,
+	})
+}
+
+type SnapshotMeta struct {
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	Filename  string `json:"filename"`
+	Existed   bool   `json:"existed"`
+	CreatedAt string `json:"created_at"`
+	Content   string `json:"content,omitempty"`
+}
+
+func (a *Agent) createSnapshot(kind, filename string, existed bool, prev []byte) (string, error) {
+	if err := os.MkdirAll(a.cfg.SnapshotDir, 0o700); err != nil {
+		return "", err
+	}
+	safeBase := strings.TrimSuffix(strings.TrimSuffix(filename, ".yaml"), ".yml")
+	id := fmt.Sprintf("%s-%s-%s", time.Now().UTC().Format("20060102-150405"), kind, safeBase)
+	meta := SnapshotMeta{
+		ID:        id,
+		Kind:      kind,
+		Filename:  filename,
+		Existed:   existed,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		Content:   string(prev),
+	}
+	raw, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(a.cfg.SnapshotDir, id+".json"), raw, 0o600); err != nil {
+		return "", err
+	}
+	a.pruneSnapshots(30)
+	return id, nil
+}
+
+func (a *Agent) pruneSnapshots(maxKeep int) {
+	entries, err := os.ReadDir(a.cfg.SnapshotDir)
+	if err != nil || len(entries) <= maxKeep {
+		return
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	for len(names) > maxKeep {
+		_ = os.Remove(filepath.Join(a.cfg.SnapshotDir, names[0]))
+		names = names[1:]
+	}
+}
+
+func (a *Agent) handleSnapshotsList(w http.ResponseWriter, _ *http.Request) {
+	entries, err := os.ReadDir(a.cfg.SnapshotDir)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"snapshots": []SnapshotMeta{}})
+		return
+	}
+	snaps := make([]SnapshotMeta, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(a.cfg.SnapshotDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		var meta SnapshotMeta
+		if err := json.Unmarshal(raw, &meta); err == nil {
+			meta.Content = ""
+			snaps = append(snaps, meta)
+		}
+	}
+	sort.Slice(snaps, func(i, j int) bool {
+		return snaps[i].CreatedAt > snaps[j].CreatedAt
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"snapshots": snaps})
+}
+
+func (a *Agent) handleSnapshotRestore(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !snapshotPattern.MatchString(id) {
+		writeError(w, http.StatusBadRequest, "Invalid snapshot ID")
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	raw, err := os.ReadFile(filepath.Join(a.cfg.SnapshotDir, id+".json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeError(w, http.StatusNotFound, "Snapshot not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "Failed to read snapshot", err.Error())
+		return
+	}
+	var meta SnapshotMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		writeError(w, http.StatusInternalServerError, "Corrupt snapshot file")
+		return
+	}
+	_, target, err := sanitizeRuleTarget(a.cfg.ConfigDir, meta.Kind, meta.Filename)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if meta.Existed {
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to prepare target directory", err.Error())
+			return
+		}
+		if err := os.WriteFile(target, []byte(meta.Content), 0o644); err != nil {
+			writeError(w, http.StatusInternalServerError, "Failed to restore rule file", err.Error())
+			return
+		}
+	} else {
+		_ = os.Remove(target)
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	if testOut, testErr := a.validateCrowdsecConfig(ctx); testErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "Snapshot restored, but crowdsec -t failed", testOut)
+		return
+	}
+	if reloadOut, reloadErr := a.reloadCrowdsec(ctx); reloadErr != nil {
+		writeError(w, http.StatusInternalServerError, "Snapshot restored, but CrowdSec reload failed", reloadOut)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restored": meta.ID, "filename": meta.Filename})
+}
+
+func (a *Agent) handleServiceReload(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	if testOut, testErr := a.validateCrowdsecConfig(ctx); testErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "crowdsec -t failed", testOut)
+		return
+	}
+	reloadOut, reloadErr := a.reloadCrowdsec(ctx)
+	if reloadErr != nil {
+		writeError(w, http.StatusInternalServerError, "systemctl reload crowdsec failed", reloadOut)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": reloadOut})
+}
+
+func (a *Agent) validateCrowdsecConfig(ctx context.Context) (string, error) {
+	stdout, stderr, err := a.runner.Run(ctx, a.cfg.CrowdsecBin, "-t")
+	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	return combined, err
+}
+
+func (a *Agent) reloadCrowdsec(ctx context.Context) (string, error) {
+	stdout, stderr, err := a.runner.Run(ctx, a.cfg.SystemctlBin, "reload", "crowdsec")
+	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	return combined, err
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func main() {
+	token := strings.TrimSpace(os.Getenv("AGENT_TOKEN"))
+	if len(token) < 16 {
+		log.Fatal("AGENT_TOKEN must be set and at least 16 characters long")
+	}
+
+	cfg := AgentConfig{
+		ListenAddr:   envOr("AGENT_LISTEN", "0.0.0.0:8095"),
+		Token:        token,
+		AllowedIPs:   splitCSV(os.Getenv("AGENT_ALLOWED_IPS")),
+		ConfigDir:    envOr("CROWDSEC_CONFIG_DIR", "/etc/crowdsec"),
+		SnapshotDir:  envOr("CROWDSEC_SNAPSHOT_DIR", "/var/lib/crowdsec-node-agent/snapshots"),
+		CscliBin:     envOr("CSCLI_BIN", "cscli"),
+		CrowdsecBin:  envOr("CROWDSEC_BIN", "crowdsec"),
+		SystemctlBin: envOr("SYSTEMCTL_BIN", "systemctl"),
+	}
+
+	agent := NewAgent(cfg, OSCommandRunner{})
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           agent.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	log.Printf("crowdsec-node-agent %s (%s) listening on %s (config=%s)", version, commitSHA, cfg.ListenAddr, cfg.ConfigDir)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("server error: %v", err)
+	}
+}
