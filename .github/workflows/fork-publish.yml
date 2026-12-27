@@ -75,3 +75,14 @@ jobs:
             VITE_BRANCH=main
             VITE_VERSION=fork-${{ steps.build_meta.outputs.sha8 }}
             DOCKER_IMAGE_REF=${{ github.repository }}
+
+      - name: Trigger Dokploy Auto-Deploy
+        env:
+          DOKPLOY_WEBHOOK_URL: ${{ secrets.DOKPLOY_WEBHOOK_URL }}
+        run: |
+          if [ -z "$DOKPLOY_WEBHOOK_URL" ]; then
+            echo "DOKPLOY_WEBHOOK_URL secret not set; skipping Dokploy deploy."
+            exit 0
+          fi
+          curl -fsS -X POST "$DOKPLOY_WEBHOOK_URL"
+          echo "Dokploy deploy webhook triggered successfully."
