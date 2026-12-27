@@ -115,6 +115,7 @@ func (a *Agent) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", a.handleHealth)
 	mux.HandleFunc("GET /api/v1/status", a.withAuth(a.handleStatus))
+	mux.HandleFunc("GET /api/v1/audit", a.withAuth(a.handleAudit))
 	mux.HandleFunc("GET /api/v1/hub", a.withAuth(a.handleHubList))
 	mux.HandleFunc("POST /api/v1/hub/update", a.withAuth(a.handleHubUpdate))
 	mux.HandleFunc("POST /api/v1/hub/upgrade", a.withAuth(a.handleHubUpgrade))
@@ -261,7 +262,11 @@ func (a *Agent) handleHubList(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	out, stderr, err := a.runner.Run(ctx, a.cfg.CscliBin, "hub", "list", "-o", "json")
+	args := []string{"hub", "list", "-o", "json"}
+	if r.URL.Query().Get("all") == "true" || r.URL.Query().Get("all") == "1" {
+		args = []string{"hub", "list", "-a", "-o", "json"}
+	}
+	out, stderr, err := a.runner.Run(ctx, a.cfg.CscliBin, args...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to list CrowdSec hub items", stderr)
 		return
@@ -273,6 +278,314 @@ func (a *Agent) handleHubList(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(out))
+}
+
+type AuditRecommendation struct {
+	Type      string `json:"type"`
+	Name      string `json:"name"`
+	Reason    string `json:"reason"`
+	Severity  string `json:"severity"`
+	Installed bool   `json:"installed"`
+	Detected  string `json:"detected"`
+}
+
+type AuditReport struct {
+	Hostname         string                `json:"hostname"`
+	DetectedServices []string              `json:"detected_services"`
+	DetectedDocker   []string              `json:"detected_docker"`
+	ListeningPorts   []string              `json:"listening_ports"`
+	InstalledCount   int                   `json:"installed_count"`
+	MissingCount     int                   `json:"missing_count"`
+	Recommendations  []AuditRecommendation `json:"recommendations"`
+}
+
+func (a *Agent) handleAudit(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	hostname, _ := os.Hostname()
+
+	// 1. Collect installed collections
+	installed := map[string]bool{}
+	if out, _, err := a.runner.Run(ctx, a.cfg.CscliBin, "collections", "list", "-o", "json"); err == nil && json.Valid([]byte(out)) {
+		var parsed struct {
+			Collections []struct {
+				Name   string `json:"name"`
+				Status string `json:"status"`
+			} `json:"collections"`
+		}
+		if err := json.Unmarshal([]byte(out), &parsed); err == nil {
+			for _, c := range parsed.Collections {
+				if c.Status == "" || strings.Contains(strings.ToLower(c.Status), "enabled") {
+					installed[strings.ToLower(c.Name)] = true
+				}
+			}
+		}
+	}
+
+	// 2. Running systemd services
+	serviceNames := []string{}
+	servicesBlob := ""
+	if out, _, err := a.runner.Run(ctx, a.cfg.SystemctlBin, "list-units", "--type=service", "--state=running", "--no-legend", "--no-pager"); err == nil {
+		servicesBlob = strings.ToLower(out)
+		for _, line := range strings.Split(out, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 0 {
+				unit := strings.TrimSuffix(fields[0], ".service")
+				if unit != "" {
+					serviceNames = append(serviceNames, unit)
+				}
+			}
+		}
+	}
+
+	// 3. Running Docker containers (if docker is available)
+	dockerNames := []string{}
+	dockerBlob := ""
+	if out, _, err := a.runner.Run(ctx, "docker", "ps", "--format", "{{.Names}} ({{.Image}})"); err == nil {
+		dockerBlob = strings.ToLower(out)
+		for _, line := range strings.Split(out, "\n") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				dockerNames = append(dockerNames, trimmed)
+			}
+		}
+	}
+
+	// 4. Listening TCP ports via ss
+	ports := []string{}
+	portsBlob := ""
+	if out, _, err := a.runner.Run(ctx, "ss", "-tlnH"); err == nil {
+		portsBlob = out
+		seenPort := map[string]bool{}
+		for _, line := range strings.Split(out, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 4 {
+				addr := fields[3]
+				if idx := strings.LastIndex(addr, ":"); idx >= 0 {
+					p := addr[idx+1:]
+					if p != "" && !seenPort[p] {
+						seenPort[p] = true
+						ports = append(ports, p)
+					}
+				}
+			}
+		}
+		sort.Strings(ports)
+	}
+
+	combined := servicesBlob + "\n" + dockerBlob
+	hasAny := func(needles ...string) string {
+		for _, n := range needles {
+			if strings.Contains(combined, strings.ToLower(n)) {
+				return n
+			}
+		}
+		return ""
+	}
+	hasPort := func(p string) bool {
+		return strings.Contains(portsBlob, ":"+p+" ") || strings.Contains(portsBlob, ":"+p+"\t")
+	}
+	pathExists := func(p string) bool {
+		_, err := os.Stat(p)
+		return err == nil
+	}
+
+	type auditRule struct {
+		name     string
+		severity string
+		reason   string
+		detect   func() string
+	}
+
+	checks := []auditRule{
+		{
+			name:     "crowdsecurity/linux",
+			severity: "high",
+			reason:   "Basis-Schutz für Linux-Hosts (Syslog, Kernel, Auth-Events)",
+			detect:   func() string { return "Linux Host" },
+		},
+		{
+			name:     "crowdsecurity/sshd",
+			severity: "high",
+			reason:   "Schutz gegen SSH-Bruteforce & Credential Stuffing",
+			detect: func() string {
+				if m := hasAny("ssh", "sshd"); m != "" || hasPort("22") {
+					return "SSH-Dienst / Port 22"
+				}
+				return ""
+			},
+		},
+		{
+			name:     "crowdsecurity/whitelist-good-actors",
+			severity: "medium",
+			reason:   "Verhindert False-Positives bei seriösen Suchmaschinen & bekannten Diensten",
+			detect:   func() string { return "Basis-Empfehlung" },
+		},
+		{
+			name:     "crowdsecurity/traefik",
+			severity: "high",
+			reason:   "Erkennt HTTP-Scans, Bruteforce & Exploits in Traefik-Logs",
+			detect: func() string {
+				if m := hasAny("traefik"); m != "" {
+					return "Traefik (" + m + ")"
+				}
+				return ""
+			},
+		},
+		{
+			name:     "crowdsecurity/nginx",
+			severity: "high",
+			reason:   "Schützt Nginx-Webserver vor Scans, Bad User-Agents & HTTP-Angriffen",
+			detect: func() string {
+				if m := hasAny("nginx"); m != "" || pathExists("/var/log/nginx") {
+					return "Nginx"
+				}
+				return ""
+			},
+		},
+		{
+			name:     "crowdsecurity/apache2",
+			severity: "high",
+			reason:   "Schützt Apache2-Webserver vor Scans & HTTP-Angriffen",
+			detect: func() string {
+				if m := hasAny("apache2", "httpd"); m != "" || pathExists("/var/log/apache2") {
+					return "Apache2"
+				}
+				return ""
+			},
+		},
+		{
+			name:     "crowdsecurity/caddy",
+			severity: "high",
+			reason:   "Schützt Caddy Reverse Proxy vor HTTP-Scans & Exploits",
+			detect: func() string {
+				if m := hasAny("caddy"); m != "" {
+					return "Caddy"
+				}
+				return ""
+			},
+		},
+		{
+			name:     "crowdsecurity/http-cve",
+			severity: "high",
+			reason:   "Erkennt bekannte HTTP-CVEs & Exploit-Scanner auf Web-Frontends (Port 80/443)",
+			detect: func() string {
+				if hasAny("traefik", "nginx", "apache2", "caddy") != "" || hasPort("80") || hasPort("443") {
+					return "Web-Frontend (Port 80/443)"
+				}
+				return ""
+			},
+		},
+		{
+			name:     "crowdsecurity/base-http-scenarios",
+			severity: "medium",
+			reason:   "Erkennt Crawling, 404-Probing, Backdoor-Scans & Path-Traversal",
+			detect: func() string {
+				if hasAny("traefik", "nginx", "apache2", "caddy") != "" || hasPort("80") || hasPort("443") {
+					return "Web-Frontend (Port 80/443)"
+				}
+				return ""
+			},
+		},
+		{
+			name:     "fulljackz/proxmox",
+			severity: "high",
+			reason:   "Schützt Proxmox VE Web-UI (Port 8006) gegen Login-Bruteforce",
+			detect: func() string {
+				if hasAny("pveproxy", "pvedaemon") != "" || hasPort("8006") {
+					return "Proxmox VE (Port 8006)"
+				}
+				return ""
+			},
+		},
+		{
+			name:     "crowdsecurity/postfix",
+			severity: "high",
+			reason:   "Schützt Postfix Mailserver gegen SMTP-Auth-Bruteforce & Relay-Scans",
+			detect: func() string {
+				if hasAny("postfix") != "" || hasPort("25") || hasPort("587") {
+					return "Postfix / SMTP"
+				}
+				return ""
+			},
+		},
+		{
+			name:     "crowdsecurity/dovecot",
+			severity: "high",
+			reason:   "Schützt Dovecot gegen IMAP/POP3-Bruteforce",
+			detect: func() string {
+				if hasAny("dovecot") != "" || hasPort("993") || hasPort("143") {
+					return "Dovecot / IMAP"
+				}
+				return ""
+			},
+		},
+		{
+			name:     "crowdsecurity/mariadb",
+			severity: "medium",
+			reason:   "Erkennt fehlerhafte Datenbank-Logins auf MariaDB/MySQL",
+			detect: func() string {
+				if hasAny("mariadb", "mysql") != "" {
+					return "MariaDB / MySQL"
+				}
+				return ""
+			},
+		},
+		{
+			name:     "crowdsecurity/pgsql",
+			severity: "medium",
+			reason:   "Erkennt Brute-Force-Versuche auf PostgreSQL",
+			detect: func() string {
+				if hasAny("postgres", "postgresql") != "" {
+					return "PostgreSQL"
+				}
+				return ""
+			},
+		},
+	}
+
+	recs := make([]AuditRecommendation, 0, len(checks))
+	missingCount := 0
+	for _, chk := range checks {
+		detected := chk.detect()
+		if detected == "" {
+			continue
+		}
+		isInstalled := installed[strings.ToLower(chk.name)]
+		if !isInstalled {
+			missingCount++
+		}
+		recs = append(recs, AuditRecommendation{
+			Type:      "collections",
+			Name:      chk.name,
+			Reason:    chk.reason,
+			Severity:  chk.severity,
+			Installed: isInstalled,
+			Detected:  detected,
+		})
+	}
+
+	// Sort: missing first, then severity (high -> medium -> low), then name
+	sevWeight := map[string]int{"high": 0, "medium": 1, "low": 2}
+	sort.Slice(recs, func(i, j int) bool {
+		if recs[i].Installed != recs[j].Installed {
+			return !recs[i].Installed
+		}
+		if sevWeight[recs[i].Severity] != sevWeight[recs[j].Severity] {
+			return sevWeight[recs[i].Severity] < sevWeight[recs[j].Severity]
+		}
+		return recs[i].Name < recs[j].Name
+	})
+
+	writeJSON(w, http.StatusOK, AuditReport{
+		Hostname:         hostname,
+		DetectedServices: serviceNames,
+		DetectedDocker:   dockerNames,
+		ListeningPorts:   ports,
+		InstalledCount:   len(installed),
+		MissingCount:     missingCount,
+		Recommendations:  recs,
+	})
 }
 
 func (a *Agent) handleHubUpdate(w http.ResponseWriter, r *http.Request) {

@@ -1,4 +1,5 @@
 import type {
+  AgentAuditReport,
   AgentHubItemType,
   AgentHubResponse,
   AgentRuleFile,
@@ -69,8 +70,11 @@ export const agentClient = {
   getStatus: (node: StoredAgentNode) =>
     requestAgent<Record<string, unknown>>(node, 'GET', '/api/v1/status', undefined, 15_000),
 
-  getHub: (node: StoredAgentNode) =>
-    requestAgent<AgentHubResponse>(node, 'GET', '/api/v1/hub', undefined, 30_000),
+  getAudit: (node: StoredAgentNode) =>
+    requestAgent<AgentAuditReport>(node, 'GET', '/api/v1/audit', undefined, 30_000),
+
+  getHub: (node: StoredAgentNode, includeAll = false) =>
+    requestAgent<AgentHubResponse>(node, 'GET', includeAll ? '/api/v1/hub?all=true' : '/api/v1/hub', undefined, 30_000),
 
   hubUpdate: (node: StoredAgentNode) =>
     requestAgent<{ ok: boolean; output: string }>(node, 'POST', '/api/v1/hub/update', undefined, 60_000),

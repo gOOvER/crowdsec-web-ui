@@ -92,3 +92,22 @@ export interface FleetRuleRolloutResult {
   error?: string;
   detail?: string;
 }
+
+export interface AgentAuditRecommendation {
+  type: AgentHubItemType;
+  name: string;
+  reason: string;
+  severity: 'high' | 'medium' | 'low';
+  installed: boolean;
+  detected: string;
+}
+
+export interface AgentAuditReport {
+  hostname: string;
+  detected_services: string[];
+  detected_docker: string[];
+  listening_ports: string[];
+  installed_count: number;
+  missing_count: number;
+  recommendations: AgentAuditRecommendation[];
+}

@@ -2,6 +2,7 @@ import { useCallback, useContext, useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
+  Download,
   FileCode2,
   History,
   Package,
@@ -9,13 +10,18 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Send,
   Server,
   ShieldAlert,
+  ShieldCheck,
+  Sparkles,
   Trash2,
   XCircle,
 } from 'lucide-react';
 import type {
+  AgentAuditReport,
+  AgentHubItem,
   AgentHubItemType,
   AgentHubResponse,
   AgentNodeStatus,
@@ -29,7 +35,48 @@ import { apiUrl } from '../lib/basePath';
 import { sessionFetch } from '../lib/sessionFetch';
 import { ToastContext } from '../contexts/toast-context';
 
-type TabId = 'fleet' | 'hub' | 'rules' | 'snapshots';
+type TabId = 'fleet' | 'audit' | 'hub' | 'rules' | 'snapshots';
+
+const POPULAR_HUB_ITEMS = new Set([
+  'crowdsecurity/linux',
+  'crowdsecurity/sshd',
+  'crowdsecurity/traefik',
+  'crowdsecurity/nginx',
+  'crowdsecurity/apache2',
+  'crowdsecurity/caddy',
+  'crowdsecurity/http-cve',
+  'crowdsecurity/base-http-scenarios',
+  'crowdsecurity/whitelist-good-actors',
+  'crowdsecurity/postfix',
+  'crowdsecurity/dovecot',
+  'crowdsecurity/mariadb',
+  'crowdsecurity/pgsql',
+  'crowdsecurity/wordpress',
+  'crowdsecurity/nextcloud',
+  'crowdsecurity/iptables',
+  'crowdsecurity/endlessh',
+  'fulljackz/proxmox',
+  'crowdsecurity/ssh-bf',
+  'crowdsecurity/ssh-slow-bf',
+  'crowdsecurity/http-probing',
+  'crowdsecurity/http-crawl-non_statics',
+  'crowdsecurity/http-bad-user-agent',
+  'crowdsecurity/http-path-traversal-probing',
+  'crowdsecurity/http-sqli-probing',
+  'crowdsecurity/http-xss-probing',
+  'crowdsecurity/syslog-logs',
+  'crowdsecurity/sshd-logs',
+  'crowdsecurity/traefik-logs',
+  'crowdsecurity/nginx-logs',
+  'crowdsecurity/rdns',
+  'crowdsecurity/cdn-whitelist',
+  'crowdsecurity/seo-bots-whitelist',
+]);
+
+function isHubItemInstalled(item: AgentHubItem): boolean {
+  const s = (item.status ?? '').toLowerCase();
+  return s.includes('enabled') || s.includes('tainted');
+}
 
 const INSTALL_CMD =
   'curl -fsSL https://raw.githubusercontent.com/gOOvER/crowdsec-web-ui/main/agent/install.sh | sudo bash';
@@ -88,8 +135,12 @@ export function Nodes() {
   const [hub, setHub] = useState<AgentHubResponse | null>(null);
   const [hubLoading, setHubLoading] = useState(false);
   const [hubType, setHubType] = useState<AgentHubItemType>('collections');
-  const [hubInstallName, setHubInstallName] = useState('');
+  const [hubSearch, setHubSearch] = useState('');
   const [hubBusy, setHubBusy] = useState(false);
+
+  // Audit state
+  const [audit, setAudit] = useState<AgentAuditReport | null>(null);
+  const [auditLoading, setAuditLoading] = useState(false);
 
   // Rules & Fleet rollout state
   const [rules, setRules] = useState<AgentRuleFile[]>([]);
@@ -150,13 +201,27 @@ export function Nodes() {
     if (!instanceId) return;
     setHubLoading(true);
     try {
-      const data = await apiJson<AgentHubResponse>(`/api/agents/${encodeURIComponent(instanceId)}/hub`);
+      const data = await apiJson<AgentHubResponse>(`/api/agents/${encodeURIComponent(instanceId)}/hub?all=true`);
       setHub(data);
     } catch (error) {
       setHub(null);
       notify(`Hub-Daten nicht verfügbar: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
       setHubLoading(false);
+    }
+  }, [notify]);
+
+  const loadAudit = useCallback(async (instanceId: string) => {
+    if (!instanceId) return;
+    setAuditLoading(true);
+    try {
+      const data = await apiJson<AgentAuditReport>(`/api/agents/${encodeURIComponent(instanceId)}/audit`);
+      setAudit(data);
+    } catch (error) {
+      setAudit(null);
+      notify(`Server-Audit nicht verfügbar: ${error instanceof Error ? error.message : String(error)}`, 'danger');
+    } finally {
+      setAuditLoading(false);
     }
   }, [notify]);
 
@@ -191,12 +256,13 @@ export function Nodes() {
   useEffect(() => {
     if (!selectedNodeId || !statuses[selectedNodeId]?.online) return;
     const timer = window.setTimeout(() => {
+      if (tab === 'audit') void loadAudit(selectedNodeId);
       if (tab === 'hub') void loadHub(selectedNodeId);
       if (tab === 'rules') void loadRules(selectedNodeId);
       if (tab === 'snapshots') void loadSnapshots(selectedNodeId);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [tab, selectedNodeId, statuses, loadHub, loadRules, loadSnapshots]);
+  }, [tab, selectedNodeId, statuses, loadAudit, loadHub, loadRules, loadSnapshots]);
 
   const handleSaveNode = async (instanceId: string) => {
     const draft = drafts[instanceId];
@@ -234,23 +300,28 @@ export function Nodes() {
     }
   };
 
-  const handleHubAction = async (action: 'update' | 'upgrade' | 'install' | 'remove', itemName?: string) => {
+  const handleHubAction = async (
+    action: 'update' | 'upgrade' | 'install' | 'remove',
+    itemName?: string,
+    overrideType?: AgentHubItemType,
+  ) => {
     if (!selectedNodeId) return;
     setHubBusy(true);
     try {
-      const targetName = itemName ?? hubInstallName.trim();
+      const targetName = (itemName ?? hubSearch).trim();
+      const targetType = overrideType ?? hubType;
       if ((action === 'install' || action === 'remove') && !targetName) {
         throw new Error('Bitte einen Hub-Item-Namen angeben');
       }
       await apiJson(`/api/agents/${encodeURIComponent(selectedNodeId)}/hub/${action}`, {
         method: 'POST',
         body: action === 'install' || action === 'remove'
-          ? JSON.stringify({ type: hubType, name: targetName })
+          ? JSON.stringify({ type: targetType, name: targetName })
           : undefined,
       });
       notify(`Hub ${action} erfolgreich (${targetName || selectedNodeId})`, 'success');
-      if (action === 'install') setHubInstallName('');
-      await loadHub(selectedNodeId);
+      if (tab === 'hub') await loadHub(selectedNodeId);
+      if (tab === 'audit') await loadAudit(selectedNodeId);
     } catch (error) {
       notify(`Hub ${action} fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     } finally {
@@ -321,7 +392,28 @@ export function Nodes() {
   };
 
   const onlineNodes = nodes.filter((n) => statuses[n.instanceId]?.online);
-  const hubItems = hub?.[hubType] ?? [];
+  const allHubItems = hub?.[hubType] ?? [];
+  const normalizedSearch = hubSearch.trim().toLowerCase();
+  const installedHubItems = allHubItems.filter(
+    (item) =>
+      isHubItemInstalled(item) &&
+      (!normalizedSearch ||
+        item.name.toLowerCase().includes(normalizedSearch) ||
+        (item.description ?? '').toLowerCase().includes(normalizedSearch)),
+  );
+  const uninstalledAll = allHubItems.filter((item) => !isHubItemInstalled(item));
+  const availableHubItems = normalizedSearch
+    ? uninstalledAll
+        .filter(
+          (item) =>
+            item.name.toLowerCase().includes(normalizedSearch) ||
+            (item.description ?? '').toLowerCase().includes(normalizedSearch),
+        )
+        .slice(0, 60)
+    : (() => {
+        const popular = uninstalledAll.filter((item) => POPULAR_HUB_ITEMS.has(item.name));
+        return popular.length > 0 ? popular : uninstalledAll.slice(0, 15);
+      })();
 
   return (
     <div className="space-y-6">
@@ -351,6 +443,7 @@ export function Nodes() {
         {(
           [
             { id: 'fleet', label: `Fleet & Setup (${onlineNodes.length}/${nodes.length})`, icon: Server },
+            { id: 'audit', label: 'Server-Audit & Vorschläge', icon: Sparkles },
             { id: 'hub', label: 'Hub Manager (cscli)', icon: Package },
             { id: 'rules', label: 'Custom Rules & Fleet Rollout', icon: FileCode2 },
             { id: 'snapshots', label: 'Snapshots & Rollback', icon: History },
@@ -575,9 +668,128 @@ export function Nodes() {
         </div>
       )}
 
+      {/* TAB: Server-Audit & Empfehlungen */}
+      {!loading && tab === 'audit' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900">
+            <div>
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white">
+                <Sparkles className="h-4 w-4 text-primary-500" />
+                Automatischer Server-Audit ({selectedNodeId})
+              </h2>
+              <p className="mt-0.5 text-xs text-gray-600 dark:text-gray-400">
+                Analysiert laufende Systemd-Dienste, Docker-Container und offene Ports und schlägt fehlende CrowdSec-Collections vor.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={auditLoading || !statuses[selectedNodeId]?.online}
+              onClick={() => void loadAudit(selectedNodeId)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
+              Audit erneut starten
+            </button>
+          </div>
+
+          {auditLoading ? (
+            <div className="rounded-xl border border-gray-200 bg-white p-8 text-center text-sm text-gray-500 dark:border-gray-800 dark:bg-gray-900">
+              Scanne Server-Dienste, Docker-Container und offene Ports...
+            </div>
+          ) : !audit ? (
+            <div className="rounded-xl border border-gray-200 bg-white p-8 text-center text-sm text-gray-500 dark:border-gray-800 dark:bg-gray-900">
+              Keine Audit-Daten verfügbar (Node-Agent evtl. offline oder veraltet).
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                <div className="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-gray-500">Fehlende Empfehlungen</p>
+                  <p className={`mt-1 text-2xl font-bold ${audit.missing_count > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                    {audit.missing_count}
+                  </p>
+                  <p className="mt-0.5 text-xs text-gray-500">{audit.installed_count} Collections aktiv</p>
+                </div>
+                <div className="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-gray-500">Erkannte Docker-Container</p>
+                  <p className="mt-1 text-2xl font-bold text-gray-900 dark:text-white">{audit.detected_docker.length}</p>
+                  <p className="mt-0.5 truncate text-xs text-gray-500">
+                    {audit.detected_docker.slice(0, 3).join(', ') || 'Keine'}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-gray-500">Offene TCP-Ports</p>
+                  <p className="mt-1 text-2xl font-bold text-gray-900 dark:text-white">{audit.listening_ports.length}</p>
+                  <p className="mt-0.5 truncate font-mono text-xs text-gray-500">
+                    {audit.listening_ports.slice(0, 10).join(', ') || '—'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
+                <table className="w-full text-left text-sm">
+                  <thead className="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500 dark:border-gray-800 dark:bg-gray-950">
+                    <tr>
+                      <th className="px-4 py-3">Vorgeschlagene Collection</th>
+                      <th className="px-4 py-3">Erkannt</th>
+                      <th className="px-4 py-3">Begründung</th>
+                      <th className="px-4 py-3 text-right">Status / Aktion</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
+                    {audit.recommendations.map((rec) => (
+                      <tr key={rec.name}>
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-xs font-semibold text-gray-900 dark:text-gray-100">
+                              {rec.name}
+                            </span>
+                            {!rec.installed && (
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                                  rec.severity === 'high'
+                                    ? 'bg-red-500/15 text-red-700 dark:text-red-400'
+                                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
+                                }`}
+                              >
+                                {rec.severity === 'high' ? 'Empfohlen' : 'Optional'}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-xs text-gray-600 dark:text-gray-400">{rec.detected}</td>
+                        <td className="px-4 py-3 text-xs text-gray-600 dark:text-gray-400">{rec.reason}</td>
+                        <td className="px-4 py-3 text-right">
+                          {rec.installed ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                              <ShieldCheck className="h-3.5 w-3.5" />
+                              Installiert
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={hubBusy}
+                              onClick={() => void handleHubAction('install', rec.name, rec.type)}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3 py-1 text-xs font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              Installieren
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       {/* TAB 2: Hub Manager */}
       {!loading && tab === 'hub' && (
-        <div className="space-y-4">
+        <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900">
             <div className="flex flex-wrap items-center gap-2">
               <select
@@ -590,21 +802,27 @@ export function Nodes() {
                 <option value="parsers">Parsers</option>
                 <option value="postoverflows">Postoverflows</option>
               </select>
-              <input
-                type="text"
-                value={hubInstallName}
-                onChange={(e) => setHubInstallName(e.target.value)}
-                placeholder="z. B. crowdsecurity/nginx oder fulljackz/proxmox"
-                className="w-72 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm dark:border-gray-700 dark:bg-gray-950"
-              />
-              <button
-                type="button"
-                disabled={hubBusy || !statuses[selectedNodeId]?.online}
-                onClick={() => void handleHubAction('install')}
-                className="rounded-lg bg-primary-600 px-3.5 py-1.5 text-sm font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
-              >
-                Installieren
-              </button>
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+                <input
+                  type="text"
+                  value={hubSearch}
+                  onChange={(e) => setHubSearch(e.target.value)}
+                  placeholder="Offiziellen Katalog durchsuchen (z. B. nginx, traefik, proxmox)..."
+                  className="w-80 rounded-lg border border-gray-300 bg-white py-1.5 pl-8 pr-3 text-sm dark:border-gray-700 dark:bg-gray-950"
+                />
+              </div>
+              {hubSearch.includes('/') && (
+                <button
+                  type="button"
+                  disabled={hubBusy || !statuses[selectedNodeId]?.online}
+                  onClick={() => void handleHubAction('install', hubSearch.trim())}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3.5 py-1.5 text-sm font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Direkt installieren
+                </button>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -626,50 +844,126 @@ export function Nodes() {
             </div>
           </div>
 
-          <div className="overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
-            {hubLoading ? (
-              <p className="p-6 text-center text-sm text-gray-500">Lade Hub-Items...</p>
-            ) : hubItems.length === 0 ? (
-              <p className="p-6 text-center text-sm text-gray-500">Keine Hub-Items gefunden (ist der Node-Agent online?).</p>
-            ) : (
-              <table className="w-full text-left text-sm">
-                <thead className="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500 dark:border-gray-800 dark:bg-gray-950">
-                  <tr>
-                    <th className="px-4 py-3">Name</th>
-                    <th className="px-4 py-3">Status</th>
-                    <th className="px-4 py-3">Version</th>
-                    <th className="px-4 py-3 text-right">Aktion</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
-                  {hubItems.map((item) => (
-                    <tr key={item.name}>
-                      <td className="px-4 py-2.5 font-mono text-xs font-medium text-gray-900 dark:text-gray-100">
-                        {item.name}
-                      </td>
-                      <td className="px-4 py-2.5 text-xs text-gray-600 dark:text-gray-400">
-                        {item.status || 'enabled'}
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-xs text-gray-600 dark:text-gray-400">
-                        {item.local_version || item.version || '—'}
-                      </td>
-                      <td className="px-4 py-2.5 text-right">
-                        <button
-                          type="button"
-                          disabled={hubBusy}
-                          onClick={() => void handleHubAction('remove', item.name)}
-                          className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-red-600 hover:bg-red-500/10 dark:text-red-400"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          Entfernen
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
+          {hubLoading ? (
+            <div className="rounded-xl border border-gray-200 bg-white p-6 text-center text-sm text-gray-500 dark:border-gray-800 dark:bg-gray-900">
+              Lade offiziellen CrowdSec-Hub-Katalog...
+            </div>
+          ) : (
+            <>
+              {/* Installed Section */}
+              <div className="overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
+                <div className="flex items-center justify-between border-b border-gray-200 bg-gray-50 px-4 py-2.5 dark:border-gray-800 dark:bg-gray-950">
+                  <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                    <CheckCircle2 className="h-4 w-4" />
+                    Installiert ({installedHubItems.length})
+                  </span>
+                </div>
+                {installedHubItems.length === 0 ? (
+                  <p className="p-5 text-center text-xs text-gray-500">
+                    Keine installierten {hubType} {normalizedSearch ? `für „${hubSearch}“` : 'gefunden'}.
+                  </p>
+                ) : (
+                  <table className="w-full text-left text-sm">
+                    <thead className="border-b border-gray-200 text-xs uppercase text-gray-500 dark:border-gray-800">
+                      <tr>
+                        <th className="px-4 py-2.5">Name</th>
+                        <th className="px-4 py-2.5">Beschreibung</th>
+                        <th className="px-4 py-2.5">Version</th>
+                        <th className="px-4 py-2.5 text-right">Aktion</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
+                      {installedHubItems.map((item) => (
+                        <tr key={item.name}>
+                          <td className="px-4 py-2.5 font-mono text-xs font-semibold text-gray-900 dark:text-gray-100">
+                            {item.name}
+                          </td>
+                          <td className="px-4 py-2.5 text-xs text-gray-600 dark:text-gray-400">
+                            {item.description || '—'}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-xs text-gray-600 dark:text-gray-400">
+                            {item.local_version || item.version || '—'}
+                          </td>
+                          <td className="px-4 py-2.5 text-right">
+                            <button
+                              type="button"
+                              disabled={hubBusy}
+                              onClick={() => void handleHubAction('remove', item.name)}
+                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-red-600 hover:bg-red-500/10 dark:text-red-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Entfernen
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              {/* Official Catalog — Not Installed */}
+              <div className="overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-gray-50 px-4 py-2.5 dark:border-gray-800 dark:bg-gray-950">
+                  <span className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-gray-700 dark:text-gray-300">
+                    <Package className="h-4 w-4 text-primary-500" />
+                    Offizieller Katalog — Nicht installiert (
+                    {normalizedSearch
+                      ? `${availableHubItems.length} Treffer`
+                      : `Beliebt · ${uninstalledAll.length} verfügbar`}
+                    )
+                  </span>
+                  {!normalizedSearch && uninstalledAll.length > availableHubItems.length && (
+                    <span className="text-[11px] text-gray-500">
+                      Zeige beliebte Pakete — nutze die Suche für alle {uninstalledAll.length} Einträge
+                    </span>
+                  )}
+                </div>
+                {availableHubItems.length === 0 ? (
+                  <p className="p-5 text-center text-xs text-gray-500">
+                    Keine passenden Pakete im offiziellen Katalog gefunden.
+                  </p>
+                ) : (
+                  <table className="w-full text-left text-sm">
+                    <thead className="border-b border-gray-200 text-xs uppercase text-gray-500 dark:border-gray-800">
+                      <tr>
+                        <th className="px-4 py-2.5">Name</th>
+                        <th className="px-4 py-2.5">Beschreibung</th>
+                        <th className="px-4 py-2.5">Version</th>
+                        <th className="px-4 py-2.5 text-right">Aktion</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
+                      {availableHubItems.map((item) => (
+                        <tr key={item.name}>
+                          <td className="px-4 py-2.5 font-mono text-xs font-medium text-gray-900 dark:text-gray-100">
+                            {item.name}
+                          </td>
+                          <td className="px-4 py-2.5 text-xs text-gray-600 dark:text-gray-400">
+                            {item.description || '—'}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-xs text-gray-600 dark:text-gray-400">
+                            {item.version || '—'}
+                          </td>
+                          <td className="px-4 py-2.5 text-right">
+                            <button
+                              type="button"
+                              disabled={hubBusy}
+                              onClick={() => void handleHubAction('install', item.name)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-primary-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              Installieren
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </>
+          )}
         </div>
       )}
 

@@ -260,14 +260,27 @@ export function registerAgentRoutes(options: {
     return context.json({ results });
   });
 
-  // Per-node Hub routes
-  app.get(`${root}/:instanceId/hub`, auth.ensureAuth, async (context) => {
+  // Per-node Audit & Hub routes
+  app.get(`${root}/:instanceId/audit`, auth.ensureAuth, async (context) => {
     const denied = ensureCanManageSettings(context);
     if (denied) return denied;
     const resolved = requireNode(context);
     if ('response' in resolved) return resolved.response;
     try {
-      return context.json(await agentClient.getHub(resolved.node));
+      return context.json(await agentClient.getAudit(resolved.node));
+    } catch (error) {
+      return handleError(context, error);
+    }
+  });
+
+  app.get(`${root}/:instanceId/hub`, auth.ensureAuth, async (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    const resolved = requireNode(context);
+    if ('response' in resolved) return resolved.response;
+    const includeAll = context.req.query('all') === 'true' || context.req.query('all') === '1';
+    try {
+      return context.json(await agentClient.getHub(resolved.node, includeAll));
     } catch (error) {
       return handleError(context, error);
     }
