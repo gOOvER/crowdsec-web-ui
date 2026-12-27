@@ -140,7 +140,10 @@ export function Nodes() {
   }, [notify]);
 
   useEffect(() => {
-    void loadFleet();
+    const timer = window.setTimeout(() => {
+      void loadFleet();
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, [loadFleet]);
 
   const loadHub = useCallback(async (instanceId: string) => {
@@ -187,9 +190,12 @@ export function Nodes() {
 
   useEffect(() => {
     if (!selectedNodeId || !statuses[selectedNodeId]?.online) return;
-    if (tab === 'hub') void loadHub(selectedNodeId);
-    if (tab === 'rules') void loadRules(selectedNodeId);
-    if (tab === 'snapshots') void loadSnapshots(selectedNodeId);
+    const timer = window.setTimeout(() => {
+      if (tab === 'hub') void loadHub(selectedNodeId);
+      if (tab === 'rules') void loadRules(selectedNodeId);
+      if (tab === 'snapshots') void loadSnapshots(selectedNodeId);
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, [tab, selectedNodeId, statuses, loadHub, loadRules, loadSnapshots]);
 
   const handleSaveNode = async (instanceId: string) => {
