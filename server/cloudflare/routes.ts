@@ -120,6 +120,23 @@ export function registerCloudflareRoutes(options: {
     return context.json({ config: store.getPublic() });
   });
 
+  // Verify token status, accessible zones, and per-feature capability matrix
+  app.post(`${root}/verify-token`, auth.ensureAuth, async (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    const body = await readBody(context);
+    const saved = store.get();
+    const token = (typeof body?.apiToken === 'string' && body.apiToken.trim()) || saved.apiToken;
+    const zoneId = (typeof body?.zoneId === 'string' && body.zoneId.trim()) || saved.zoneId || undefined;
+    if (!token) return context.json({ error: 'API token is required' }, 400);
+    try {
+      const result = await cloudflareClient.verifyToken(token, zoneId);
+      return context.json(result);
+    } catch (error) {
+      return handleError(context, error);
+    }
+  });
+
   // Discover zones with saved or provided token
   app.post(`${root}/zones`, auth.ensureAuth, async (context) => {
     const denied = ensureCanManageSettings(context);

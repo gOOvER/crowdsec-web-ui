@@ -3,7 +3,9 @@ import type {
   CloudflareAccessRule,
   CloudflareAccessTarget,
   CloudflareAnalytics24h,
+  CloudflareCapabilityCheck,
   CloudflareSecurityLevel,
+  CloudflareTokenVerifyResult,
   CloudflareWafRule,
   CloudflareZoneSecurityState,
   CloudflareZoneSummary,
@@ -242,5 +244,101 @@ export const cloudflareClient = {
     const ipv4 = (await v4Res.text()).split('\n').map((s) => s.trim()).filter(Boolean);
     const ipv6 = (await v6Res.text()).split('\n').map((s) => s.trim()).filter(Boolean);
     return { ipv4, ipv6 };
+  },
+
+  async verifyToken(apiToken: string, preferredZoneId?: string): Promise<CloudflareTokenVerifyResult> {
+    let status = 'invalid';
+    let expiresOn: string | null = null;
+    try {
+      const verify = await cfRequest<{ id?: string; status?: string; expires_on?: string | null }>(
+        apiToken,
+        'GET',
+        '/user/tokens/verify',
+      );
+      status = verify.status ?? 'active';
+      expiresOn = verify.expires_on ?? null;
+    } catch (error) {
+      return {
+        valid: false,
+        status: 'invalid',
+        zones: [],
+        capabilities: [],
+        error: error instanceof Error ? error.message : 'Token verification failed',
+      };
+    }
+
+    let zones: CloudflareZoneSummary[] = [];
+    try {
+      zones = await this.listZones(apiToken);
+    } catch {
+      zones = [];
+    }
+
+    const targetZone =
+      (preferredZoneId ? zones.find((z) => z.id === preferredZoneId) : undefined)
+      ?? (preferredZoneId ? { id: preferredZoneId, name: preferredZoneId, status: 'unknown', plan: 'Unknown', accountId: '' } : zones[0]);
+
+    if (!targetZone) {
+      return {
+        valid: status === 'active',
+        status,
+        expiresOn,
+        testedZone: null,
+        zones,
+        capabilities: [
+          { key: 'zones', label: 'Zonen auflisten', scope: 'Zone:Read', ok: false, detail: 'Keine Zonen sichtbar oder fehlendes Zone:Read Recht' },
+        ],
+      };
+    }
+
+    const probe = async (
+      key: string,
+      label: string,
+      scope: string,
+      fn: () => Promise<unknown>,
+    ): Promise<CloudflareCapabilityCheck> => {
+      try {
+        await fn();
+        return { key, label, scope, ok: true };
+      } catch (err) {
+        return {
+          key,
+          label,
+          scope,
+          ok: false,
+          detail: err instanceof Error ? err.message : 'Fehlende Berechtigung',
+        };
+      }
+    };
+
+    const capabilities = await Promise.all([
+      probe('zone_read', 'Zone lesen', 'Zone:Read', () =>
+        cfRequest(apiToken, 'GET', `/zones/${targetZone.id}`),
+      ),
+      probe('zone_settings', 'Security Settings / Under Attack / SSL', 'Zone Settings:Read/Edit', () =>
+        cfRequest(apiToken, 'GET', `/zones/${targetZone.id}/settings/security_level`),
+      ),
+      probe('access_rules', 'IP Access Rules (CrowdSec Ban-Sync)', 'Firewall Services:Edit', () =>
+        cfRequest(apiToken, 'GET', `/zones/${targetZone.id}/firewall/access_rules/rules?per_page=1`),
+      ),
+      probe('waf_rules', 'WAF Custom Rules (Free 5/Zone)', 'Zone WAF:Read/Edit', () =>
+        cfRequest(apiToken, 'GET', `/zones/${targetZone.id}/rulesets/phases/http_request_firewall_custom/entrypoint`),
+      ),
+      probe('bot_fight', 'Bot Fight Mode (Free)', 'Bot Management:Edit', () =>
+        cfRequest(apiToken, 'GET', `/zones/${targetZone.id}/bot_management`),
+      ),
+      probe('analytics', '24h Edge Analytics (GraphQL)', 'Analytics:Read', () =>
+        this.getAnalytics24h(apiToken, targetZone.id),
+      ),
+    ]);
+
+    return {
+      valid: status === 'active',
+      status,
+      expiresOn,
+      testedZone: { id: targetZone.id, name: targetZone.name },
+      zones,
+      capabilities,
+    };
   },
 };

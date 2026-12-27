@@ -72,3 +72,21 @@ export interface CloudflareSyncResult {
   totalCrowdsecTargets: number;
   errors: string[];
 }
+
+export interface CloudflareCapabilityCheck {
+  key: string;
+  label: string;
+  scope: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export interface CloudflareTokenVerifyResult {
+  valid: boolean;
+  status: string;
+  expiresOn?: string | null;
+  testedZone?: { id: string; name: string } | null;
+  zones: CloudflareZoneSummary[];
+  capabilities: CloudflareCapabilityCheck[];
+  error?: string;
+}

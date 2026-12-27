@@ -18,8 +18,8 @@ import type {
   CloudflareAccessRule,
   CloudflareAccessTarget,
   CloudflareConfigPublic,
-  CloudflareSecurityLevel,
   CloudflareSyncResult,
+  CloudflareTokenVerifyResult,
   CloudflareWafRule,
   CloudflareZoneSecurityState,
   CloudflareZoneSummary,
@@ -64,6 +64,8 @@ export function CloudflareShieldPanel() {
   const [apiTokenDraft, setApiTokenDraft] = useState('');
   const [zones, setZones] = useState<CloudflareZoneSummary[]>([]);
   const [loadingZones, setLoadingZones] = useState(false);
+  const [verifyingToken, setVerifyingToken] = useState(false);
+  const [tokenReport, setTokenReport] = useState<CloudflareTokenVerifyResult | null>(null);
   const [savingConfig, setSavingConfig] = useState(false);
 
   const [overviewLoading, setOverviewLoading] = useState(false);
@@ -116,6 +118,43 @@ export function CloudflareShieldPanel() {
     }, 0);
     return () => window.clearTimeout(timer);
   }, [loadConfig]);
+
+  const handleVerifyToken = async () => {
+    setVerifyingToken(true);
+    setTokenReport(null);
+    try {
+      const res = await cfApi<CloudflareTokenVerifyResult>('/api/cloudflare/verify-token', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(apiTokenDraft.trim() ? { apiToken: apiTokenDraft.trim() } : {}),
+          ...(config?.zoneId ? { zoneId: config.zoneId } : {}),
+        }),
+      });
+      setTokenReport(res);
+      if (res.zones.length > 0) {
+        setZones(res.zones);
+        if (config && !config.zoneId) {
+          setConfig({
+            ...config,
+            zoneId: res.zones[0].id,
+            zoneName: res.zones[0].name,
+            accountId: res.zones[0].accountId,
+          });
+        }
+      }
+      const okCaps = res.capabilities.filter((c) => c.ok).length;
+      notify(
+        res.valid
+          ? `Token aktiv (${res.zones.length} Zone(n), ${okCaps}/${res.capabilities.length} Berechtigungen OK)`
+          : `Token ungültig: ${res.error || res.status}`,
+        res.valid ? 'success' : 'danger',
+      );
+    } catch (error) {
+      notify(`Token-Prüfung fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
+    } finally {
+      setVerifyingToken(false);
+    }
+  };
 
   const handleLoadZones = async () => {
     setLoadingZones(true);
@@ -317,6 +356,14 @@ export function CloudflareShieldPanel() {
               />
               <button
                 type="button"
+                disabled={verifyingToken || (!apiTokenDraft.trim() && !config.hasToken)}
+                onClick={() => void handleVerifyToken()}
+                className="shrink-0 rounded-lg border border-primary-500/40 bg-primary-500/10 px-3 py-1.5 text-xs font-semibold text-primary-700 hover:bg-primary-500/20 disabled:opacity-50 dark:text-primary-300"
+              >
+                {verifyingToken ? 'Prüfe...' : 'Token prüfen'}
+              </button>
+              <button
+                type="button"
                 disabled={loadingZones || (!apiTokenDraft.trim() && !config.hasToken)}
                 onClick={() => void handleLoadZones()}
                 className="shrink-0 rounded-lg border border-gray-300 px-3 py-1.5 text-xs font-medium hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:hover:bg-gray-800"
@@ -391,6 +438,94 @@ export function CloudflareShieldPanel() {
             />
           </div>
         </div>
+
+        {tokenReport && (
+          <div className="rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-gray-800 dark:bg-gray-950 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold">
+                <span
+                  className={`rounded-full px-2 py-0.5 ${
+                    tokenReport.valid
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                      : 'bg-red-500/15 text-red-700 dark:text-red-400'
+                  }`}
+                >
+                  Token-Status: {tokenReport.status}
+                </span>
+                {tokenReport.testedZone && (
+                  <span className="text-gray-600 dark:text-gray-400">
+                    Geprüft gegen Zone: <strong className="font-mono">{tokenReport.testedZone.name}</strong>
+                  </span>
+                )}
+                {tokenReport.expiresOn && (
+                  <span className="text-gray-500">
+                    Läuft ab: {new Date(tokenReport.expiresOn).toLocaleDateString()}
+                  </span>
+                )}
+              </div>
+              {tokenReport.error && <span className="text-xs text-red-600 dark:text-red-400">{tokenReport.error}</span>}
+            </div>
+
+            {tokenReport.zones.length > 0 && (
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+                  Zugängliche Zonen ({tokenReport.zones.length}) — Klick zum Auswählen:
+                </p>
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {tokenReport.zones.map((z) => {
+                    const selected = config.zoneId === z.id;
+                    return (
+                      <button
+                        key={z.id}
+                        type="button"
+                        onClick={() =>
+                          setConfig({ ...config, zoneId: z.id, zoneName: z.name, accountId: z.accountId })
+                        }
+                        className={`rounded-md border px-2.5 py-1 font-mono text-xs transition ${
+                          selected
+                            ? 'border-primary-500 bg-primary-500/15 font-semibold text-primary-700 dark:text-primary-300'
+                            : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-100 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300'
+                        }`}
+                      >
+                        {z.name} <span className="text-[10px] opacity-70">({z.plan})</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {tokenReport.capabilities.length > 0 && (
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+                  Berechtigungen (Capabilities):
+                </p>
+                <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {tokenReport.capabilities.map((cap) => (
+                    <div
+                      key={cap.key}
+                      className={`rounded-lg border px-2.5 py-2 text-xs ${
+                        cap.ok
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                          : 'border-red-500/30 bg-red-500/10 text-red-800 dark:text-red-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 font-semibold">
+                        <span>{cap.ok ? '✓' : '✗'} {cap.label}</span>
+                      </div>
+                      <p className="mt-0.5 font-mono text-[10px] opacity-80">{cap.scope}</p>
+                      {!cap.ok && cap.detail && (
+                        <p className="mt-0.5 truncate text-[10px]" title={cap.detail}>
+                          {cap.detail}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <button
