@@ -155,6 +155,7 @@ export function Nodes() {
   const [activeEnrollToken, setActiveEnrollToken] = useState<string | null>(null);
   const [tokenBusy, setTokenBusy] = useState(false);
   const [pendingEnrollments, setPendingEnrollments] = useState<PendingAgentEnrollment[]>([]);
+  const knownPendingIdsRef = useRef<Set<string>>(new Set());
   const [approvalDrafts, setApprovalDrafts] = useState<
     Record<string, { targetMode: string; customId: string; displayName: string }>
   >({});
@@ -221,6 +222,7 @@ export function Nodes() {
         setActiveEnrollToken(null);
       }
       setPendingEnrollments(pendingRes.pending);
+      knownPendingIdsRef.current = new Set(pendingRes.pending.map((item) => item.id));
       setApprovalDrafts((prev) => {
         const next = { ...prev };
         for (const item of pendingRes.pending) {
@@ -265,6 +267,53 @@ export function Nodes() {
     }, 0);
     return () => window.clearTimeout(timer);
   }, [loadFleet]);
+
+  // Live-poll pending enrollment requests while on the Fleet tab or while an enrollment token is active
+  useEffect(() => {
+    if (tab !== 'fleet' && !tokenStatus.active) return;
+    let cancelled = false;
+    const pollPending = async () => {
+      if (tokenStatus.active && tokenStatus.expiresAt && Date.parse(tokenStatus.expiresAt) <= Date.now()) {
+        setTokenStatus({ active: false });
+        setActiveEnrollToken(null);
+      }
+      try {
+        const res = await apiJson<{ pending: PendingAgentEnrollment[] }>('/api/agents/enroll/pending');
+        if (cancelled) return;
+        const newlyArrived = res.pending.filter((item) => !knownPendingIdsRef.current.has(item.id));
+        knownPendingIdsRef.current = new Set(res.pending.map((item) => item.id));
+        setPendingEnrollments(res.pending);
+        if (newlyArrived.length > 0) {
+          setApprovalDrafts((prev) => {
+            const next = { ...prev };
+            for (const item of newlyArrived) {
+              if (!next[item.id]) {
+                next[item.id] = {
+                  targetMode: '__new__',
+                  customId: item.suggestedId,
+                  displayName: item.hostname,
+                };
+              }
+            }
+            return next;
+          });
+          notify(
+            `Neue Server-Anfrage eingegangen: ${newlyArrived.map((i) => i.hostname).join(', ')}`,
+            'info',
+          );
+        }
+      } catch {
+        // Ignore transient polling errors
+      }
+    };
+    const interval = window.setInterval(() => {
+      void pollPending();
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [tab, tokenStatus.active, tokenStatus.expiresAt, notify]);
 
   const loadHub = useCallback(async (instanceId: string) => {
     if (!instanceId) return;
