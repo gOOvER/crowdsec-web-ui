@@ -5,6 +5,7 @@ const AGENTS_META_KEY = 'node_agents_config';
 
 export interface StoredAgentNode {
   instanceId: string;
+  displayName?: string;
   url: string;
   token: string;
   enabled: boolean;
@@ -13,7 +14,7 @@ export interface StoredAgentNode {
 export interface AgentNodeStore {
   list: () => StoredAgentNode[];
   get: (instanceId: string) => StoredAgentNode | null;
-  upsert: (input: { instanceId: string; url: string; token?: string; enabled?: boolean }) => StoredAgentNode;
+  upsert: (input: { instanceId: string; displayName?: string; url: string; token?: string; enabled?: boolean }) => StoredAgentNode;
   remove: (instanceId: string) => boolean;
 }
 
@@ -80,6 +81,7 @@ export function createAgentNodeStore(
         if (typeof rec.url !== 'string' || !rec.url) continue;
         out[id] = {
           instanceId: id,
+          ...(typeof rec.displayName === 'string' && rec.displayName.trim() ? { displayName: rec.displayName.trim() } : {}),
           url: rec.url,
           token: typeof rec.token === 'string' ? rec.token : '',
           enabled: rec.enabled !== false,
@@ -108,7 +110,7 @@ export function createAgentNodeStore(
     get(instanceId) {
       return readAll()[instanceId] ?? null;
     },
-    upsert({ instanceId, url, token, enabled }) {
+    upsert({ instanceId, displayName, url, token, enabled }) {
       const normalizedUrl = normalizeAgentUrl(url);
       const saved = readSaved();
       const existing = readAll()[instanceId];
@@ -118,8 +120,12 @@ export function createAgentNodeStore(
       if (nextToken.length < 16) {
         throw new Error('Agent token must be at least 16 characters long');
       }
+      const nextDisplayName = displayName !== undefined
+        ? displayName.trim() || undefined
+        : existing?.displayName;
       const next: StoredAgentNode = {
         instanceId,
+        ...(nextDisplayName ? { displayName: nextDisplayName } : {}),
         url: normalizedUrl,
         token: nextToken,
         enabled: enabled ?? existing?.enabled ?? true,

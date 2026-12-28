@@ -1,11 +1,13 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Clock,
   Cloud,
   Copy,
   Download,
   FileCode2,
   History,
+  KeyRound,
   Package,
   Play,
   RefreshCw,
@@ -19,10 +21,14 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  UserCheck,
+  UserX,
   XCircle,
 } from 'lucide-react';
 import type {
   AgentAuditReport,
+  AgentEnrollmentTokenCreated,
+  AgentEnrollmentTokenStatus,
   AgentHubItem,
   AgentHubItemType,
   AgentHubResponse,
@@ -32,6 +38,7 @@ import type {
   AgentRuleKind,
   AgentSnapshotMeta,
   FleetRuleRolloutResult,
+  PendingAgentEnrollment,
 } from '../../../shared/agent';
 import { apiUrl } from '../lib/basePath';
 import { sessionFetch } from '../lib/sessionFetch';
@@ -143,6 +150,16 @@ export function Nodes() {
   const [drafts, setDrafts] = useState<Record<string, { url: string; token: string; enabled: boolean }>>({});
   const [savingNode, setSavingNode] = useState<string | null>(null);
 
+  // Auto-Enrollment state
+  const [tokenStatus, setTokenStatus] = useState<AgentEnrollmentTokenStatus>({ active: false });
+  const [activeEnrollToken, setActiveEnrollToken] = useState<string | null>(null);
+  const [tokenBusy, setTokenBusy] = useState(false);
+  const [pendingEnrollments, setPendingEnrollments] = useState<PendingAgentEnrollment[]>([]);
+  const [approvalDrafts, setApprovalDrafts] = useState<
+    Record<string, { targetMode: string; customId: string; displayName: string }>
+  >({});
+  const [processingPendingId, setProcessingPendingId] = useState<string | null>(null);
+
   // Selected node for Hub / Rules / Snapshots
   const [selectedNodeId, setSelectedNodeId] = useState<string>('');
   const selectedNodeRef = useRef<string>('');
@@ -192,11 +209,31 @@ export function Nodes() {
     if (!quiet) setLoading(true);
     setRefreshing(true);
     try {
-      const [cfgRes, statusRes] = await Promise.all([
+      const [cfgRes, statusRes, tokenRes, pendingRes] = await Promise.all([
         apiJson<{ nodes: AgentNodeSummary[] }>('/api/agents'),
         apiJson<{ nodes: AgentNodeStatus[] }>('/api/agents/fleet/status'),
+        apiJson<AgentEnrollmentTokenStatus>('/api/agents/enroll/token').catch(() => ({ active: false })),
+        apiJson<{ pending: PendingAgentEnrollment[] }>('/api/agents/enroll/pending').catch(() => ({ pending: [] })),
       ]);
       setNodes(cfgRes.nodes);
+      setTokenStatus(tokenRes);
+      if (!tokenRes.active) {
+        setActiveEnrollToken(null);
+      }
+      setPendingEnrollments(pendingRes.pending);
+      setApprovalDrafts((prev) => {
+        const next = { ...prev };
+        for (const item of pendingRes.pending) {
+          if (!next[item.id]) {
+            next[item.id] = {
+              targetMode: '__new__',
+              customId: item.suggestedId,
+              displayName: item.hostname,
+            };
+          }
+        }
+        return next;
+      });
       const statusMap: Record<string, AgentNodeStatus> = {};
       for (const s of statusRes.nodes) {
         statusMap[s.instanceId] = s;
@@ -384,6 +421,100 @@ export function Nodes() {
       notify(`Reload fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
     }
   };
+
+  const handleRemoveNode = async (instanceId: string) => {
+    try {
+      await apiJson(`/api/agents/${encodeURIComponent(instanceId)}`, { method: 'DELETE' });
+      notify(`Node-Agent entfernt (${instanceId})`, 'success');
+      await loadFleet(true);
+    } catch (error) {
+      notify(`Entfernen fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
+    }
+  };
+
+  const handleGenerateEnrollToken = async () => {
+    setTokenBusy(true);
+    try {
+      const created = await apiJson<AgentEnrollmentTokenCreated>('/api/agents/enroll/token', {
+        method: 'POST',
+        body: JSON.stringify({ ttlMinutes: 30 }),
+      });
+      setActiveEnrollToken(created.token);
+      setTokenStatus({
+        active: true,
+        createdAt: created.createdAt,
+        expiresAt: created.expiresAt,
+      });
+      notify('Enrollment-Token erstellt (30 Min. gültig) — Befehl kann jetzt kopiert werden.', 'success');
+    } catch (error) {
+      notify(`Token-Erstellung fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
+    } finally {
+      setTokenBusy(false);
+    }
+  };
+
+  const handleRevokeEnrollToken = async () => {
+    setTokenBusy(true);
+    try {
+      await apiJson('/api/agents/enroll/token', { method: 'DELETE' });
+      setActiveEnrollToken(null);
+      setTokenStatus({ active: false });
+      notify('Enrollment-Token widerrufen', 'info');
+    } catch (error) {
+      notify(`Widerrufen fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
+    } finally {
+      setTokenBusy(false);
+    }
+  };
+
+  const handleApproveEnrollment = async (item: PendingAgentEnrollment) => {
+    const draft = approvalDrafts[item.id] ?? {
+      targetMode: '__new__',
+      customId: item.suggestedId,
+      displayName: item.hostname,
+    };
+    const instanceId = draft.targetMode === '__new__' ? draft.customId.trim() : draft.targetMode;
+    const displayName = draft.targetMode === '__new__' ? draft.displayName.trim() : undefined;
+    if (!instanceId) {
+      notify('Bitte eine gültige Node-ID angeben.', 'danger');
+      return;
+    }
+    setProcessingPendingId(item.id);
+    try {
+      await apiJson(`/api/agents/enroll/pending/${encodeURIComponent(item.id)}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({ instanceId, ...(displayName ? { displayName } : {}) }),
+      });
+      notify(`Server „${item.hostname}“ angenommen und aktiviert (${instanceId})`, 'success');
+      await loadFleet(true);
+    } catch (error) {
+      notify(`Annehmen fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
+    } finally {
+      setProcessingPendingId(null);
+    }
+  };
+
+  const handleRejectEnrollment = async (item: PendingAgentEnrollment) => {
+    setProcessingPendingId(item.id);
+    try {
+      await apiJson(`/api/agents/enroll/pending/${encodeURIComponent(item.id)}/reject`, {
+        method: 'POST',
+      });
+      notify(`Anfrage von „${item.hostname}“ abgelehnt`, 'info');
+      await loadFleet(true);
+    } catch (error) {
+      notify(`Ablehnen fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`, 'danger');
+    } finally {
+      setProcessingPendingId(null);
+    }
+  };
+
+  const enrollBaseUrl = typeof window !== 'undefined'
+    ? `${window.location.origin}${apiUrl('').replace(/\/+$/, '')}`
+    : '';
+  const activeInstallCmd = activeEnrollToken
+    ? `curl -fsSL https://raw.githubusercontent.com/gOOvER/crowdsec-web-ui/main/agent/install.sh | sudo ENROLL_URL="${enrollBaseUrl}" ENROLL_TOKEN="${activeEnrollToken}" bash`
+    : INSTALL_CMD;
 
   const handleHubAction = async (
     action: 'update' | 'upgrade' | 'install' | 'remove',
@@ -622,15 +753,20 @@ export function Nodes() {
       <div className="flex flex-wrap gap-2 border-b border-gray-200 pb-3 dark:border-gray-800">
         {(
           [
-            { id: 'fleet', label: `Fleet & Setup (${onlineNodes.length}/${nodes.length})`, icon: Server },
+            {
+              id: 'fleet',
+              label: `Fleet & Setup (${onlineNodes.length}/${nodes.length})`,
+              icon: Server,
+              badge: pendingEnrollments.length > 0 ? pendingEnrollments.length : undefined,
+            },
             { id: 'audit', label: 'Server-Audit & Vorschläge', icon: Sparkles },
             { id: 'hub', label: 'Hub Manager (cscli)', icon: Package },
             { id: 'profiles', label: 'Profiles (profiles.yaml)', icon: SlidersHorizontal },
             { id: 'rules', label: 'Custom Rules & Fleet Rollout', icon: FileCode2 },
             { id: 'snapshots', label: 'Snapshots & Rollback', icon: History },
             { id: 'cloudflare', label: 'Cloudflare (Free)', icon: Cloud },
-          ] as const
-        ).map(({ id, label, icon: Icon }) => (
+          ] as Array<{ id: TabId; label: string; icon: typeof Server; badge?: number }>
+        ).map(({ id, label, icon: Icon, badge }) => (
           <button
             key={id}
             type="button"
@@ -643,6 +779,11 @@ export function Nodes() {
           >
             <Icon className="h-4 w-4" />
             {label}
+            {badge !== undefined && (
+              <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-amber-500 px-1.5 text-xs font-bold text-white">
+                {badge}
+              </span>
+            )}
           </button>
         ))}
       </div>
@@ -656,21 +797,198 @@ export function Nodes() {
       {/* TAB 1: Fleet & Setup */}
       {!loading && tab === 'fleet' && (
         <div className="space-y-6">
+          {/* Pending Server Enrollment Approvals */}
+          {pendingEnrollments.length > 0 && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-5 dark:border-amber-700/70 dark:bg-amber-950/25">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="flex items-center gap-2 text-sm font-semibold text-amber-900 dark:text-amber-200">
+                    <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                    Ausstehende Server-Anfragen ({pendingEnrollments.length})
+                  </h2>
+                  <p className="mt-0.5 text-xs text-amber-800/90 dark:text-amber-300/80">
+                    Neue Server haben sich per Enrollment-Token gemeldet. Prüfe Hostname und IP und bestätige die Aufnahme in deine Fleet.
+                  </p>
+                </div>
+              </div>
+              <div className="mt-4 space-y-3">
+                {pendingEnrollments.map((item) => {
+                  const draft = approvalDrafts[item.id] ?? {
+                    targetMode: '__new__',
+                    customId: item.suggestedId,
+                    displayName: item.hostname,
+                  };
+                  const busy = processingPendingId === item.id;
+                  return (
+                    <div
+                      key={item.id}
+                      className="rounded-lg border border-amber-200 bg-white p-4 shadow-xs dark:border-amber-800/60 dark:bg-gray-900"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-gray-900 dark:text-white">
+                              {item.hostname}
+                            </span>
+                            <span className="rounded bg-gray-100 px-2 py-0.5 font-mono text-xs text-gray-700 dark:bg-gray-800 dark:text-gray-300">
+                              {item.agentUrl}
+                            </span>
+                            {item.remoteIp && (
+                              <span className="font-mono text-xs text-gray-500">IP: {item.remoteIp}</span>
+                            )}
+                          </div>
+                          <div className="mt-1 flex flex-wrap gap-3 text-xs text-gray-500 dark:text-gray-400">
+                            {item.crowdsecVersion && <span>CrowdSec: {item.crowdsecVersion}</span>}
+                            {(item.os || item.arch) && (
+                              <span>
+                                System: {[item.os, item.arch].filter(Boolean).join('/')}
+                              </span>
+                            )}
+                            <span>Gemeldet: {new Date(item.createdAt).toLocaleString()}</span>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleRejectEnrollment(item)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:bg-gray-900 dark:text-red-400 dark:hover:bg-red-950/40"
+                          >
+                            <UserX className="h-3.5 w-3.5" />
+                            Ablehnen
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleApproveEnrollment(item)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                          >
+                            <UserCheck className="h-3.5 w-3.5" />
+                            Annehmen
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="mt-3 grid grid-cols-1 gap-3 border-t border-gray-100 pt-3 sm:grid-cols-3 dark:border-gray-800">
+                        <div>
+                          <label className="block text-xs font-medium text-gray-700 dark:text-gray-300">
+                            Zuordnung
+                          </label>
+                          <select
+                            value={draft.targetMode}
+                            onChange={(e) =>
+                              setApprovalDrafts((prev) => ({
+                                ...prev,
+                                [item.id]: { ...draft, targetMode: e.target.value },
+                              }))
+                            }
+                            className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-100"
+                          >
+                            <option value="__new__">Als neuen eigenständigen Node anlegen</option>
+                            {nodes.map((n) => (
+                              <option key={n.instanceId} value={n.instanceId}>
+                                Bestehender Instanz zuordnen: {n.instanceName} ({n.instanceId})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        {draft.targetMode === '__new__' && (
+                          <>
+                            <div>
+                              <label className="block text-xs font-medium text-gray-700 dark:text-gray-300">
+                                Node-ID
+                              </label>
+                              <input
+                                type="text"
+                                value={draft.customId}
+                                onChange={(e) =>
+                                  setApprovalDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: { ...draft, customId: e.target.value },
+                                  }))
+                                }
+                                placeholder="z. B. web-lechner-widmann"
+                                className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 font-mono text-xs text-gray-900 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-100"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-medium text-gray-700 dark:text-gray-300">
+                                Anzeigename
+                              </label>
+                              <input
+                                type="text"
+                                value={draft.displayName}
+                                onChange={(e) =>
+                                  setApprovalDrafts((prev) => ({
+                                    ...prev,
+                                    [item.id]: { ...draft, displayName: e.target.value },
+                                  }))
+                                }
+                                placeholder="z. B. web.lechner-widmann.eu"
+                                className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-gray-900 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-100"
+                              />
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Installer Card */}
           <div className="rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-gray-900">
-            <h2 className="text-sm font-semibold text-gray-900 dark:text-white">
-              1-Klick Go-Agent Installation auf deinen CrowdSec-Servern
-            </h2>
-            <p className="mt-1 text-xs text-gray-600 dark:text-gray-400">
-              Lädt das statische Go-Binary (<code>crowdsec-node-agent</code>), erzeugt automatisch ein sicheres Token, richtet den systemd-Dienst ein und beschränkt den Zugriff auf <code>135.125.155.72</code>.
-            </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-gray-900 dark:text-white">
+                  1-Klick Go-Agent Installation &amp; Auto-Enrollment
+                </h2>
+                <p className="mt-1 text-xs text-gray-600 dark:text-gray-400">
+                  Lädt das statische Go-Binary (<code>crowdsec-node-agent</code>), erzeugt ein sicheres Token und meldet den Server mit einem aktiven Enrollment-Token automatisch zur Bestätigung oben an.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {tokenStatus.active && tokenStatus.expiresAt && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                    <Clock className="h-3.5 w-3.5" />
+                    Token aktiv bis {new Date(tokenStatus.expiresAt).toLocaleTimeString()}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={tokenBusy}
+                  onClick={() => void handleGenerateEnrollToken()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-primary-700 disabled:opacity-50"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  {tokenStatus.active ? 'Neues Token (30 Min.)' : 'Enrollment-Token erzeugen'}
+                </button>
+                {tokenStatus.active && (
+                  <button
+                    type="button"
+                    disabled={tokenBusy}
+                    onClick={() => void handleRevokeEnrollToken()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-800 dark:bg-gray-800 dark:text-red-400"
+                  >
+                    Widerrufen
+                  </button>
+                )}
+              </div>
+            </div>
             <div className="mt-3 flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 font-mono text-xs text-gray-800 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-200">
-              <code className="flex-1 overflow-x-auto">{INSTALL_CMD}</code>
+              <code className="flex-1 overflow-x-auto whitespace-nowrap">{activeInstallCmd}</code>
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard.writeText(INSTALL_CMD);
-                  notify('Install-Befehl kopiert', 'success');
+                  void navigator.clipboard.writeText(activeInstallCmd);
+                  notify(
+                    activeEnrollToken
+                      ? 'Auto-Enrollment Install-Befehl kopiert'
+                      : 'Install-Befehl kopiert',
+                    'success',
+                  );
                 }}
                 className="inline-flex shrink-0 items-center gap-1 rounded border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200"
               >
@@ -678,6 +996,11 @@ export function Nodes() {
                 Kopieren
               </button>
             </div>
+            {tokenStatus.active && !activeEnrollToken && (
+              <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                Ein Enrollment-Token ist aktiv, wird aus Sicherheitsgründen aber nur einmalig nach Erstellung im Klartext angezeigt. Klicke auf „Neues Token“, um einen neuen 1-Klick-Befehl zu erzeugen.
+              </p>
+            )}
           </div>
 
           {/* Node Cards Grid */}
@@ -692,9 +1015,16 @@ export function Nodes() {
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div>
-                      <h3 className="text-base font-semibold text-gray-900 dark:text-white">
-                        {node.instanceName}
-                      </h3>
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-base font-semibold text-gray-900 dark:text-white">
+                          {node.instanceName}
+                        </h3>
+                        {node.isStandalone && (
+                          <span className="rounded-full bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+                            Standalone
+                          </span>
+                        )}
+                      </div>
                       <p className="font-mono text-xs text-gray-500">{node.instanceId}</p>
                     </div>
                     {status?.online ? (
@@ -801,6 +1131,16 @@ export function Nodes() {
                         Agent aktiv
                       </label>
                       <div className="flex items-center gap-2">
+                        {node.isStandalone && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRemoveNode(node.instanceId)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-300 px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-800 dark:text-red-400 dark:hover:bg-red-950/40"
+                            title="Standalone-Node entfernen"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         {status?.online && (
                           <button
                             type="button"

@@ -7,6 +7,35 @@ export interface AgentNodeSummary {
   url: string;
   enabled: boolean;
   hasToken: boolean;
+  isStandalone?: boolean;
+}
+
+export interface AgentEnrollmentTokenStatus {
+  active: boolean;
+  createdAt?: string;
+  expiresAt?: string;
+}
+
+export interface AgentEnrollmentTokenCreated extends AgentEnrollmentTokenStatus {
+  active: true;
+  token: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface PendingAgentEnrollment {
+  id: string;
+  hostname: string;
+  suggestedId: string;
+  agentUrl: string;
+  remoteIp?: string;
+  os?: string;
+  arch?: string;
+  crowdsecVersion?: string;
+  agentVersion?: string;
+  lapiUrl?: string;
+  hasAgentToken: boolean;
+  createdAt: string;
 }
 
 export interface AgentBouncerInfo {

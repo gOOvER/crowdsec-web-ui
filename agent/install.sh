@@ -9,11 +9,17 @@ set -euo pipefail
 #   ALLOWED_IP=135.125.155.72
 #   AGENT_REPO=gOOvER/crowdsec-web-ui
 #   AGENT_VERSION=latest
+#   ENROLL_URL=https://crowdsec.example.com
+#   ENROLL_TOKEN=<short-lived-token-from-web-ui>
+#   AGENT_PUBLIC_IP=<override-ip-for-agent-url>
 
 AGENT_PORT="${AGENT_PORT:-8095}"
 ALLOWED_IP="${ALLOWED_IP:-135.125.155.72}"
 AGENT_REPO="${AGENT_REPO:-gOOvER/crowdsec-web-ui}"
 AGENT_VERSION="${AGENT_VERSION:-agent-latest}"
+ENROLL_URL="${ENROLL_URL:-}"
+ENROLL_TOKEN="${ENROLL_TOKEN:-}"
+AGENT_PUBLIC_IP="${AGENT_PUBLIC_IP:-}"
 BIN_PATH="/usr/local/bin/crowdsec-node-agent"
 ENV_PATH="/etc/crowdsec-node-agent.env"
 SERVICE_PATH="/etc/systemd/system/crowdsec-node-agent.service"
@@ -109,3 +115,48 @@ echo " Allowed IP: ${ALLOWED_IP}"
 echo " Token:      ${AGENT_TOKEN}"
 echo " Status:     systemctl status crowdsec-node-agent"
 echo "=================================================================="
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/ }"
+  s="${s//$'\r'/ }"
+  printf '%s' "$s"
+}
+
+if [[ -n "$ENROLL_URL" && -n "$ENROLL_TOKEN" ]]; then
+  NODE_HOSTNAME="$(hostname -f 2>/dev/null || hostname)"
+  NODE_IP="$AGENT_PUBLIC_IP"
+  if [[ -z "$NODE_IP" ]]; then
+    NODE_IP="$(curl -fsS --max-time 4 https://api.ipify.org 2>/dev/null || true)"
+  fi
+  if [[ -z "$NODE_IP" ]]; then
+    NODE_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  AGENT_URL="http://${NODE_IP:-127.0.0.1}:${AGENT_PORT}"
+  CS_VERSION="$(crowdsec -version 2>&1 | grep -m1 'version:' | awk '{print $2}' || true)"
+  NODE_OS="$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+
+  PAYLOAD=$(printf '{"hostname":"%s","agentUrl":"%s","agentToken":"%s","remoteIp":"%s","os":"%s","arch":"%s","crowdsecVersion":"%s","agentVersion":"%s"}' \
+    "$(json_escape "$NODE_HOSTNAME")" \
+    "$(json_escape "$AGENT_URL")" \
+    "$(json_escape "$AGENT_TOKEN")" \
+    "$(json_escape "$NODE_IP")" \
+    "$(json_escape "$NODE_OS")" \
+    "$(json_escape "$GOARCH")" \
+    "$(json_escape "$CS_VERSION")" \
+    "$(json_escape "$AGENT_VERSION")")
+
+  echo ""
+  echo "==> Submitting enrollment request to ${ENROLL_URL%/}/api/agents/enroll ..."
+  if curl -fsS --max-time 15 -X POST \
+    -H "Authorization: Bearer ${ENROLL_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d "$PAYLOAD" \
+    "${ENROLL_URL%/}/api/agents/enroll" >/dev/null; then
+    echo "==> Enrollment request submitted! Please approve '${NODE_HOSTNAME}' in CrowdSec Web UI (Nodes & Rules)."
+  else
+    echo "Warning: Auto-enrollment request failed (check ENROLL_URL / ENROLL_TOKEN). You can still add this node manually using the token above." >&2
+  fi
+fi

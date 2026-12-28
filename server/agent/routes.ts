@@ -11,6 +11,7 @@ import type { AuditLogger } from '../audit-log';
 import type { CrowdsecDatabase } from '../database';
 import type { NotificationSecretStore } from '../notifications/secret-store';
 import { agentClient, AgentRequestError } from './client';
+import { createAgentEnrollmentStore, VALID_NODE_ID_PATTERN } from './enrollment-store';
 import { createAgentNodeStore, type StoredAgentNode } from './store';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -18,6 +19,8 @@ type HonoContext = any;
 
 const VALID_RULE_KINDS = new Set<AgentRuleKind>(['scenario', 'parser', 'postoverflow', 'acquisition']);
 const VALID_HUB_TYPES = new Set<AgentHubItemType>(['collections', 'scenarios', 'parsers', 'postoverflows']);
+const ENROLL_RATE_WINDOW_MS = 15 * 60_000;
+const ENROLL_RATE_MAX_ATTEMPTS = 10;
 
 async function readJsonBody(context: HonoContext): Promise<Record<string, unknown> | null> {
   const body = await context.req.json().catch(() => null);
@@ -37,15 +40,70 @@ export function registerAgentRoutes(options: {
   const { app, instances, database, secretStore, auth, auditLog, ensureCanManageSettings } = options;
   const root = `${options.basePath}/api/agents`;
   const store = createAgentNodeStore(database, secretStore);
+  const enrollmentStore = createAgentEnrollmentStore(database, secretStore);
+  const enrollAttempts = new Map<string, number[]>();
 
   const instanceMap = new Map(instances.map((i) => [i.id, i]));
 
+  function getAllKnownNodes(): Array<{ id: string; name: string; isStandalone: boolean }> {
+    const combined: Array<{ id: string; name: string; isStandalone: boolean }> = instances.map((i) => ({
+      id: i.id,
+      name: i.name,
+      isStandalone: false,
+    }));
+    for (const stored of store.list()) {
+      if (!instanceMap.has(stored.instanceId)) {
+        combined.push({
+          id: stored.instanceId,
+          name: stored.displayName || stored.instanceId,
+          isStandalone: true,
+        });
+      }
+    }
+    return combined;
+  }
+
+  function resolveInstanceName(instanceId: string): string {
+    return instanceMap.get(instanceId)?.name ?? store.get(instanceId)?.displayName ?? instanceId;
+  }
+
+  function extractClientIp(context: HonoContext): string {
+    const forwarded = context.req.header('x-forwarded-for');
+    if (forwarded) {
+      const first = forwarded.split(',')[0]?.trim();
+      if (first) return first;
+    }
+    const realIp = context.req.header('x-real-ip')?.trim();
+    if (realIp) return realIp;
+    return 'unknown';
+  }
+
+  function checkEnrollRateLimit(ip: string): boolean {
+    const now = Date.now();
+    const recent = (enrollAttempts.get(ip) ?? []).filter((ts) => now - ts < ENROLL_RATE_WINDOW_MS);
+    if (recent.length >= ENROLL_RATE_MAX_ATTEMPTS) {
+      enrollAttempts.set(ip, recent);
+      return false;
+    }
+    recent.push(now);
+    enrollAttempts.set(ip, recent);
+    // Keep map bounded
+    if (enrollAttempts.size > 500) {
+      for (const [key, timestamps] of enrollAttempts.entries()) {
+        if (timestamps.every((ts) => now - ts >= ENROLL_RATE_WINDOW_MS)) {
+          enrollAttempts.delete(key);
+        }
+      }
+    }
+    return true;
+  }
+
   function requireNode(context: HonoContext): { node: StoredAgentNode } | { response: Response } {
     const instanceId = String(context.req.param('instanceId') ?? '');
-    if (!instanceMap.has(instanceId)) {
+    const node = store.get(instanceId);
+    if (!instanceMap.has(instanceId) && !node) {
       return { response: context.json({ error: `Unknown instance "${instanceId}"` }, 404) };
     }
-    const node = store.get(instanceId);
     if (!node || !node.enabled) {
       return { response: context.json({ error: `No enabled node agent configured for "${instanceId}"` }, 404) };
     }
@@ -65,12 +123,12 @@ export function registerAgentRoutes(options: {
     );
   }
 
-  // List all CrowdSec instances + their node-agent configuration (never returns token)
+  // List all CrowdSec instances + standalone enrolled nodes (never returns token)
   app.get(root, auth.ensureAuth, (context) => {
     const denied = ensureCanManageSettings(context);
     if (denied) return denied;
     const saved = new Map(store.list().map((n) => [n.instanceId, n]));
-    const nodes: AgentNodeSummary[] = instances.map((inst) => {
+    const nodes: AgentNodeSummary[] = getAllKnownNodes().map((inst) => {
       const entry = saved.get(inst.id);
       return {
         instanceId: inst.id,
@@ -78,17 +136,194 @@ export function registerAgentRoutes(options: {
         url: entry?.url ?? '',
         enabled: entry?.enabled ?? false,
         hasToken: Boolean(entry?.token),
+        ...(inst.isStandalone ? { isStandalone: true } : {}),
       };
     });
     return context.json({ nodes });
   });
 
-  // Configure / update a node agent for an instance
+  // --- Auto-Enrollment endpoints (registered before /:instanceId) ---
+
+  // Get current enrollment token status (never exposes plaintext token)
+  app.get(`${root}/enroll/token`, auth.ensureAuth, (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    return context.json(enrollmentStore.getTokenStatus());
+  });
+
+  // Generate a new short-lived enrollment token (admin-only)
+  app.post(`${root}/enroll/token`, auth.ensureAuth, async (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    const body = await readJsonBody(context);
+    const ttlMinutes = typeof body?.ttlMinutes === 'number' ? body.ttlMinutes : undefined;
+    const created = enrollmentStore.createToken(ttlMinutes);
+    auditLog.record(context, {
+      action: 'agent.enroll-token-create',
+      outcome: 'success',
+      expires_at: created.expiresAt,
+    });
+    return context.json(created);
+  });
+
+  // Revoke active enrollment token (admin-only)
+  app.delete(`${root}/enroll/token`, auth.ensureAuth, (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    const revoked = enrollmentStore.revokeToken();
+    if (revoked) {
+      auditLog.record(context, {
+        action: 'agent.enroll-token-revoke',
+        outcome: 'success',
+      });
+    }
+    return context.json({ ok: true, revoked });
+  });
+
+  // Agent self-enrollment submission (authenticated via short-lived enrollment Bearer token)
+  app.post(`${root}/enroll`, async (context) => {
+    const clientIp = extractClientIp(context);
+    if (!checkEnrollRateLimit(clientIp)) {
+      return context.json({ error: 'Too many enrollment attempts, please try again later' }, 429);
+    }
+    const authHeader = context.req.header('authorization') ?? '';
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    const providedToken = match?.[1]?.trim() ?? '';
+    if (!enrollmentStore.verifyToken(providedToken)) {
+      auditLog.record(context, {
+        action: 'agent.enroll-submit',
+        outcome: 'failure',
+        reason: 'invalid_or_expired_token',
+        remote_ip: clientIp,
+      });
+      return context.json({ error: 'Invalid or expired enrollment token' }, 401);
+    }
+
+    const body = await readJsonBody(context);
+    if (!body) {
+      return context.json({ error: 'Invalid JSON body' }, 400);
+    }
+    try {
+      const pending = enrollmentStore.submit({
+        hostname: String(body.hostname ?? ''),
+        agentUrl: String(body.agentUrl ?? ''),
+        agentToken: String(body.agentToken ?? ''),
+        remoteIp: typeof body.remoteIp === 'string' && body.remoteIp.trim() ? body.remoteIp : clientIp,
+        os: typeof body.os === 'string' ? body.os : undefined,
+        arch: typeof body.arch === 'string' ? body.arch : undefined,
+        crowdsecVersion: typeof body.crowdsecVersion === 'string' ? body.crowdsecVersion : undefined,
+        agentVersion: typeof body.agentVersion === 'string' ? body.agentVersion : undefined,
+        lapiUrl: typeof body.lapiUrl === 'string' ? body.lapiUrl : undefined,
+      });
+      auditLog.record(context, {
+        action: 'agent.enroll-submit',
+        outcome: 'success',
+        enrollment_id: pending.id,
+        hostname: pending.hostname,
+        agent_url: pending.agentUrl,
+      });
+      return context.json({ ok: true, status: 'pending_approval', enrollment: pending }, 202);
+    } catch (error) {
+      return context.json(
+        { error: error instanceof Error ? error.message : 'Invalid enrollment payload' },
+        400,
+      );
+    }
+  });
+
+  // List pending node enrollment requests (admin-only, never returns agentToken)
+  app.get(`${root}/enroll/pending`, auth.ensureAuth, (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    return context.json({ pending: enrollmentStore.listPending() });
+  });
+
+  // Approve a pending enrollment request and register it as a Fleet node (admin-only)
+  app.post(`${root}/enroll/pending/:id/approve`, auth.ensureAuth, async (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    const id = String(context.req.param('id') ?? '');
+    const pending = enrollmentStore.getPending(id);
+    if (!pending) {
+      return context.json({ error: 'Pending enrollment not found' }, 404);
+    }
+
+    const body = (await readJsonBody(context)) ?? {};
+    const targetId = typeof body.instanceId === 'string' && body.instanceId.trim()
+      ? body.instanceId.trim()
+      : pending.suggestedId;
+    if (!VALID_NODE_ID_PATTERN.test(targetId)) {
+      return context.json(
+        { error: 'Invalid instanceId (must match lowercase alphanumeric, dash or underscore, max 63 chars)' },
+        400,
+      );
+    }
+    const displayName = typeof body.displayName === 'string' && body.displayName.trim()
+      ? body.displayName.trim().slice(0, 128)
+      : pending.hostname;
+
+    try {
+      const saved = store.upsert({
+        instanceId: targetId,
+        displayName: instanceMap.has(targetId) ? undefined : displayName,
+        url: pending.agentUrl,
+        token: pending.agentToken,
+        enabled: true,
+      });
+      enrollmentStore.removePending(id);
+      auditLog.record(context, {
+        action: 'agent.enroll-approve',
+        outcome: 'success',
+        enrollment_id: id,
+        instance_id: saved.instanceId,
+        hostname: pending.hostname,
+        url: saved.url,
+      });
+      return context.json({
+        ok: true,
+        node: {
+          instanceId: saved.instanceId,
+          instanceName: resolveInstanceName(saved.instanceId),
+          url: saved.url,
+          enabled: saved.enabled,
+          hasToken: Boolean(saved.token),
+          ...(!instanceMap.has(saved.instanceId) ? { isStandalone: true } : {}),
+        },
+      });
+    } catch (error) {
+      return context.json(
+        { error: error instanceof Error ? error.message : 'Approval failed' },
+        400,
+      );
+    }
+  });
+
+  // Reject and discard a pending enrollment request (admin-only)
+  app.post(`${root}/enroll/pending/:id/reject`, auth.ensureAuth, (context) => {
+    const denied = ensureCanManageSettings(context);
+    if (denied) return denied;
+    const id = String(context.req.param('id') ?? '');
+    const pending = enrollmentStore.getPending(id);
+    if (!pending) {
+      return context.json({ error: 'Pending enrollment not found' }, 404);
+    }
+    enrollmentStore.removePending(id);
+    auditLog.record(context, {
+      action: 'agent.enroll-reject',
+      outcome: 'success',
+      enrollment_id: id,
+      hostname: pending.hostname,
+      agent_url: pending.agentUrl,
+    });
+    return context.json({ ok: true });
+  });
+
+  // Configure / update a node agent for an instance or standalone node
   app.put(`${root}/:instanceId`, auth.ensureAuth, async (context) => {
     const denied = ensureCanManageSettings(context);
     if (denied) return denied;
     const instanceId = String(context.req.param('instanceId') ?? '');
-    if (!instanceMap.has(instanceId)) {
+    if (!instanceMap.has(instanceId) && !store.get(instanceId)) {
       return context.json({ error: `Unknown instance "${instanceId}"` }, 404);
     }
     const body = await readJsonBody(context);
@@ -98,6 +333,7 @@ export function registerAgentRoutes(options: {
     try {
       const saved = store.upsert({
         instanceId,
+        displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
         url: body.url,
         token: typeof body.token === 'string' ? body.token : undefined,
         enabled: typeof body.enabled === 'boolean' ? body.enabled : true,
@@ -112,10 +348,11 @@ export function registerAgentRoutes(options: {
       return context.json({
         node: {
           instanceId: saved.instanceId,
-          instanceName: instanceMap.get(instanceId)!.name,
+          instanceName: resolveInstanceName(instanceId),
           url: saved.url,
           enabled: saved.enabled,
           hasToken: Boolean(saved.token),
+          ...(!instanceMap.has(instanceId) ? { isStandalone: true } : {}),
         },
       });
     } catch (error) {
@@ -138,13 +375,13 @@ export function registerAgentRoutes(options: {
     return context.json({ ok: true, removed });
   });
 
-  // Live Fleet Status across all configured instances
+  // Live Fleet Status across all configured instances + standalone nodes
   app.get(`${root}/fleet/status`, auth.ensureAuth, async (context) => {
     const denied = ensureCanManageSettings(context);
     if (denied) return denied;
     const saved = new Map(store.list().map((n) => [n.instanceId, n]));
     const results: AgentNodeStatus[] = await Promise.all(
-      instances.map(async (inst): Promise<AgentNodeStatus> => {
+      getAllKnownNodes().map(async (inst): Promise<AgentNodeStatus> => {
         const node = saved.get(inst.id);
         if (!node) {
           return {
@@ -214,7 +451,7 @@ export function registerAgentRoutes(options: {
 
     const targets = store
       .list()
-      .filter((n) => n.enabled && instanceMap.has(n.instanceId))
+      .filter((n) => n.enabled)
       .filter((n) => requestedIds.length === 0 || requestedIds.includes(n.instanceId));
 
     if (targets.length === 0) {
@@ -223,7 +460,7 @@ export function registerAgentRoutes(options: {
 
     const results: FleetRuleRolloutResult[] = await Promise.all(
       targets.map(async (node): Promise<FleetRuleRolloutResult> => {
-        const instanceName = instanceMap.get(node.instanceId)?.name ?? node.instanceId;
+        const instanceName = resolveInstanceName(node.instanceId);
         try {
           const res = await agentClient.putRule(node, { kind, filename, content, dry_run: dryRun });
           return {
@@ -460,14 +697,14 @@ export function registerAgentRoutes(options: {
     }
     const targets = store
       .list()
-      .filter((n) => n.enabled && instanceMap.has(n.instanceId))
+      .filter((n) => n.enabled)
       .filter((n) => requestedIds.length === 0 || requestedIds.includes(n.instanceId));
     if (targets.length === 0) {
       return context.json({ error: 'No enabled target node agents selected' }, 400);
     }
     const results: FleetRuleRolloutResult[] = await Promise.all(
       targets.map(async (node): Promise<FleetRuleRolloutResult> => {
-        const instanceName = instanceMap.get(node.instanceId)?.name ?? node.instanceId;
+        const instanceName = resolveInstanceName(node.instanceId);
         try {
           const res = await agentClient.putProfiles(node, { content, dry_run: dryRun });
           return {
@@ -545,10 +782,10 @@ export function registerAgentRoutes(options: {
   app.post(`${root}/fleet/update`, auth.ensureAuth, async (context) => {
     const denied = ensureCanManageSettings(context);
     if (denied) return denied;
-    const targets = store.list().filter((n) => n.enabled && instanceMap.has(n.instanceId));
+    const targets = store.list().filter((n) => n.enabled);
     const results = await Promise.all(
       targets.map(async (node) => {
-        const instanceName = instanceMap.get(node.instanceId)?.name ?? node.instanceId;
+        const instanceName = resolveInstanceName(node.instanceId);
         try {
           const res = await agentClient.selfUpdate(node);
           return { instanceId: node.instanceId, instanceName, ok: true, ...res };
