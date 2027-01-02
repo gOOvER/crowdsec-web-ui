@@ -1,3 +1,14 @@
+> [!IMPORTANT]
+> **Repository Archived — Development Discontinued**
+>
+> I have discontinued development of this standalone fork and archived this repository as a **concept & reference**.
+>
+> The entire CrowdSec management concept has moved into **[RivoCP](https://github.com/RivoCP/rivocp)** as a completely new, native modular **CrowdSec Security (IPS)** suite — including live LAPI dashboards, world attack map, AbuseIPDB v2 integration, Prometheus metrics, Hub Marketplace, Server Audit, and multi-server fleet management powered by the standalone **[RivoCP CrowdSec Agent](https://github.com/RivoCP/crowdsec-agent)**.
+>
+> **Thank you to [@TheDuffman85](https://github.com/TheDuffman85)** — the original author of [TheDuffman85/crowdsec-web-ui](https://github.com/TheDuffman85/crowdsec-web-ui) — for the great ideas, architecture, and inspiration that made this possible!
+
+---
+
 <div align="center">
   <img src="client/public/logo.svg" alt="CrowdSec Web UI Logo" width="400" />
 </div>
