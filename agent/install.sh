@@ -102,8 +102,14 @@ systemctl enable crowdsec-node-agent.service
 systemctl restart crowdsec-node-agent.service
 
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-  echo "==> Adding UFW rule: allow ${ALLOWED_IP} -> ${AGENT_PORT}/tcp"
-  ufw allow from "${ALLOWED_IP}" to any port "${AGENT_PORT}" proto tcp comment "crowdsec-node-agent" >/dev/null || true
+  IFS=',' read -ra ALLOWED_IPS_ARR <<< "${ALLOWED_IP}"
+  for ip in "${ALLOWED_IPS_ARR[@]}"; do
+    ip="$(echo "$ip" | xargs)"
+    if [[ -n "$ip" ]]; then
+      echo "==> Adding UFW rule: allow ${ip} -> ${AGENT_PORT}/tcp"
+      ufw allow from "${ip}" to any port "${AGENT_PORT}" proto tcp comment "crowdsec-node-agent" >/dev/null || true
+    fi
+  done
 fi
 
 echo ""
