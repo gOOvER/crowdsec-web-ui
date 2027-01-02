@@ -47,10 +47,36 @@ chmod 0755 "${BIN_PATH}.tmp"
 mv "${BIN_PATH}.tmp" "${BIN_PATH}"
 
 if [[ -f "$ENV_PATH" ]]; then
-  echo "==> Keeping existing ${ENV_PATH}"
+  echo "==> Updating existing ${ENV_PATH} (preserving token & existing ALLOWED_IPs)"
   # shellcheck disable=SC1090
   source "$ENV_PATH"
   AGENT_TOKEN="${AGENT_TOKEN:-}"
+
+  # Keep actual listening port from AGENT_LISTEN (e.g. 0.0.0.0:8096 -> 8096)
+  if [[ -n "${AGENT_LISTEN:-}" && "${AGENT_LISTEN}" == *:* ]]; then
+    EXISTING_PORT="${AGENT_LISTEN##*:}"
+    if [[ "$EXISTING_PORT" =~ ^[0-9]+$ ]]; then
+      AGENT_PORT="$EXISTING_PORT"
+    fi
+  fi
+
+  # Merge any new ALLOWED_IP entries into existing AGENT_ALLOWED_IPS (deduplicated)
+  MERGED_IPS="${AGENT_ALLOWED_IPS:-127.0.0.1,172.17.0.1}"
+  if [[ -n "${ALLOWED_IP:-}" ]]; then
+    IFS=',' read -ra NEW_IPS_ARR <<< "${ALLOWED_IP}"
+    for nip in "${NEW_IPS_ARR[@]}"; do
+      nip="$(echo "$nip" | xargs)"
+      if [[ -n "$nip" && ",${MERGED_IPS}," != *",${nip},"* ]]; then
+        MERGED_IPS="${MERGED_IPS:+${MERGED_IPS},}${nip}"
+      fi
+    done
+    if grep -q '^AGENT_ALLOWED_IPS=' "$ENV_PATH"; then
+      sed -i "s|^AGENT_ALLOWED_IPS=.*|AGENT_ALLOWED_IPS=${MERGED_IPS}|" "$ENV_PATH"
+    else
+      echo "AGENT_ALLOWED_IPS=${MERGED_IPS}" >> "$ENV_PATH"
+    fi
+    AGENT_ALLOWED_IPS="$MERGED_IPS"
+  fi
 else
   AGENT_TOKEN="$(openssl rand -hex 24)"
   ALLOWED_IPS_LIST="127.0.0.1,172.17.0.1"
